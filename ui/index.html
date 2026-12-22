@@ -1,0 +1,638 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="duet-token" content="__DUET_TOKEN__">
+<meta name="duet-default-pid" content="__DEFAULT_PID__">
+<title>duet</title>
+<style>
+:root {
+  --bg: #f6f7f9; --surface: #ffffff; --surface-2: #f0f2f5; --border: #dfe3ea;
+  --text: #161b22; --muted: #5b6573; --accent: #2563eb; --accent-hover: #1d4ed8;
+  --pass-bg: #dcfce7; --pass-fg: #15803d; --fail-bg: #fee2e2; --fail-fg: #b91c1c;
+  --block-bg: #fef3c7; --block-fg: #b45309; --ready-bg: #e5e7eb; --ready-fg: #374151;
+  --shadow: 0 8px 28px rgba(0,0,0,.12);
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1217; --surface: #171c24; --surface-2: #1f2631; --border: #2c3545;
+    --text: #e6edf3; --muted: #8b949e; --accent: #3b82f6; --accent-hover: #60a5fa;
+    --pass-bg: #143524; --pass-fg: #4ade80; --fail-bg: #3f181c; --fail-fg: #f87171;
+    --block-bg: #3b2a12; --block-fg: #fbbf24; --ready-bg: #27303f; --ready-fg: #cbd5e1;
+    --shadow: 0 8px 28px rgba(0,0,0,.45);
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font-family: var(--font-sans); font-size: 14px; line-height: 1.5; }
+body { display: flex; overflow: hidden; }
+[hidden] { display: none !important; }
+
+/* Sidebar */
+#sidebar { width: 156px; flex-shrink: 0; background: var(--surface); border-right: 1px solid var(--border); display: flex; flex-direction: column; padding: 12px 8px; gap: 4px; }
+.nav-brand { font-weight: 800; font-size: 16px; padding: 4px 10px 10px; letter-spacing: -0.02em; display: flex; align-items: center; justify-content: space-between; }
+.nav-item { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 7px; color: var(--muted); text-decoration: none; font-weight: 500; font-size: 13.5px; border: none; background: transparent; width: 100%; text-align: left; cursor: pointer; }
+.nav-item:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
+.nav-item.active { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); font-weight: 600; }
+.nav-item:disabled { opacity: .4; cursor: not-allowed; }
+.nav-spacer { flex: 1; }
+.nav-foot { font-size: 11.5px; color: var(--muted); padding: 6px 10px; border-top: 1px solid var(--border); }
+
+/* Shell */
+.shell { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+header { background: var(--surface); border-bottom: 1px solid var(--border); padding: 10px 16px; flex-shrink: 0; }
+.top-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.proj-name { font-weight: 700; font-size: 14px; cursor: pointer; }
+.plan-name, .cache-summary { color: var(--muted); font-family: var(--font-mono); font-size: 12.5px; }
+.cache-summary { margin-left: auto; }
+.sep { color: var(--border); }
+.agents-pair { font-family: var(--font-mono); font-size: 12.5px; }
+.round-label { font-weight: 600; font-size: 13px; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--ready-bg); color: var(--ready-fg); }
+.pill[data-status="running"] { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
+.pill[data-status="done"] { background: var(--pass-bg); color: var(--pass-fg); }
+.pill[data-status="waiting"], .pill[data-status="blocked"] { background: var(--block-bg); color: var(--block-fg); }
+.pill[data-status="error"] { background: var(--fail-bg); color: var(--fail-fg); }
+.pill-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.pill[data-status="running"] .pill-dot { animation: pulse 1.2s infinite; }
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
+
+.header-sub { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px; flex-wrap: wrap; position: relative; }
+.stages-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
+.stages-label { color: var(--muted); font-weight: 600; }
+.stage-step { display: inline-flex; align-items: center; gap: 4px; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-2); color: var(--muted); font-weight: 500; }
+.stage-step[data-state="passed"] { background: var(--pass-bg); color: var(--pass-fg); border-color: transparent; }
+.stage-step[data-state="current"] { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); font-weight: 600; }
+.stage-arrow { color: var(--border); user-select: none; }
+.toolbar { display: flex; align-items: center; gap: 6px; margin-left: auto; position: relative; }
+
+button { font: inherit; font-size: 13px; padding: 5px 11px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; }
+button:hover:not(:disabled) { background: var(--surface-2); border-color: var(--muted); }
+button:disabled { opacity: .42; cursor: not-allowed; }
+button.primary { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+button.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+button.danger:not(:disabled) { color: var(--fail-fg); border-color: color-mix(in srgb, var(--fail-fg) 40%, var(--border)); }
+button.sm { font-size: 12px; padding: 3px 8px; }
+
+/* Views */
+.view { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
+.view-scroll { flex: 1; overflow-y: auto; padding: 18px 22px; }
+.view-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
+.view-head h2 { margin: 0; font-size: 18px; }
+
+/* Next Banner (#next-banner) */
+#next-banner { background: var(--surface); border-bottom: 1px solid var(--border); padding: 10px 16px; display: flex; flex-direction: column; gap: 8px; flex-shrink: 0; }
+#next-banner[data-status="waiting"], #next-banner[data-status="blocked"] { background: color-mix(in srgb, var(--block-bg) 55%, var(--surface)); border-bottom-color: color-mix(in srgb, var(--block-fg) 35%, var(--border)); }
+#next-banner[data-status="error"] { background: color-mix(in srgb, var(--fail-bg) 60%, var(--surface)); border-bottom-color: color-mix(in srgb, var(--fail-fg) 40%, var(--border)); }
+#next-banner[data-status="done"] { background: color-mix(in srgb, var(--pass-bg) 45%, var(--surface)); border-bottom-color: color-mix(in srgb, var(--pass-fg) 30%, var(--border)); }
+.banner-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.banner-title { font-weight: 600; font-size: 13.5px; }
+.banner-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.banner-pre { margin: 0; padding: 8px 10px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; font-family: var(--font-mono); font-size: 12px; max-height: 170px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+.banner-pre.collapsed { max-height: 62px; }
+.banner-inline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.banner-inline input, .banner-inline textarea { flex: 1; min-width: 220px; padding: 6px 9px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); font: inherit; font-size: 13px; }
+.queued-list { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; }
+.queued-chip { display: inline-flex; align-items: center; gap: 5px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 999px; padding: 2px 9px; }
+.queued-chip button { border: none; background: transparent; padding: 0 2px; font-size: 13px; color: var(--muted); }
+
+/* Run View Split */
+.run-grid { flex: 1; display: grid; grid-template-columns: minmax(320px, 1.25fr) minmax(260px, 1fr); min-height: 0; overflow: hidden; }
+.pane-left { border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; }
+.pane-right { display: grid; grid-template-rows: 1fr 1fr; min-height: 0; }
+.pane-title { padding: 7px 14px; font-size: 12px; font-weight: 600; color: var(--muted); background: var(--surface); border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; }
+#timeline { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+.empty-hint { color: var(--muted); font-size: 13px; text-align: center; padding: 32px 16px; }
+.stage-section { display: flex; flex-direction: column; gap: 10px; }
+.stage-heading { font-size: 12.5px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+.stage-heading::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+.stage-summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+.stage-toggle { border: none; background: transparent; padding: 0; font-weight: 600; font-size: 13px; display: inline-flex; align-items: center; gap: 6px; text-align: left; }
+.stage-pass-tag { color: var(--pass-fg); font-size: 12px; font-weight: 600; }
+.round-group { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+.round-header { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 8px; display: flex; align-items: center; gap: 8px; }
+.round-header::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+.cards { display: flex; flex-wrap: wrap; gap: 8px; }
+.card { flex: 1 1 205px; text-align: left; padding: 9px 11px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-2); display: flex; flex-direction: column; gap: 5px; cursor: pointer; }
+.card:hover { border-color: var(--accent); }
+.card.running { border-style: dashed; border-color: var(--accent); cursor: default; }
+.card.selected { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent); }
+.card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.card-title { font-weight: 600; font-size: 13px; }
+.card-meta { font-size: 11.5px; color: var(--muted); font-family: var(--font-mono); }
+.badge { padding: 1px 7px; border-radius: 4px; font-size: 11px; font-weight: 700; font-family: var(--font-mono); background: var(--ready-bg); color: var(--ready-fg); }
+.badge.pass { background: var(--pass-bg); color: var(--pass-fg); }
+.badge.fail { background: var(--fail-bg); color: var(--fail-fg); }
+.badge.blocked { background: var(--block-bg); color: var(--block-fg); }
+.badge.running { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
+.event-note { font-size: 12px; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border); }
+.event-note.warning { border-color: var(--block-fg); color: var(--block-fg); background: var(--block-bg); }
+.event-note.error { border-color: var(--fail-fg); color: var(--fail-fg); background: var(--fail-bg); }
+.live-box { display: flex; flex-direction: column; min-height: 0; background: var(--surface); }
+.live-box + .live-box { border-top: 1px solid var(--border); }
+.live-timer { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
+.live-timer.active { color: var(--accent); font-weight: 600; }
+.live-log { flex: 1; overflow-y: auto; padding: 8px 12px; font-family: var(--font-mono); font-size: 12px; line-height: 1.55; }
+.live-item { white-space: pre-wrap; word-break: break-word; padding: 1px 0; }
+.live-tool { color: var(--accent); font-weight: 600; }
+.live-empty { color: var(--muted); font-style: italic; }
+
+/* Footer composer */
+#run-footer { background: var(--surface); border-top: 1px solid var(--border); padding: 8px 16px; display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+#say-role { padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font: inherit; font-size: 13px; }
+#composer { flex: 1; padding: 7px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font: inherit; font-size: 13px; resize: vertical; min-height: 36px; max-height: 120px; }
+#composer:disabled { opacity: .55; cursor: not-allowed; }
+.key-hint { font-size: 11px; color: var(--muted); white-space: nowrap; }
+
+/* Cards Grid (Projects / History) */
+.grid-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 12px; }
+.panel-card { background: var(--surface); border: 1px solid var(--border); border-radius: 9px; padding: 14px; display: flex; flex-direction: column; gap: 8px; }
+.panel-card:hover { border-color: color-mix(in srgb, var(--accent) 50%, var(--border)); }
+.mono-sm { font-family: var(--font-mono); font-size: 12px; color: var(--muted); word-break: break-all; }
+
+/* Plans View */
+.plans-layout { flex: 1; display: grid; grid-template-columns: 220px 1fr 240px; min-height: 0; overflow: hidden; }
+.plans-side { border-right: 1px solid var(--border); background: var(--surface); display: flex; flex-direction: column; min-height: 0; padding: 10px; gap: 8px; overflow-y: auto; }
+.plans-main { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+.plans-bar { padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--surface); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.plans-split { flex: 1; display: grid; grid-template-columns: 1fr 1fr; min-height: 0; overflow: hidden; }
+.plans-editor { border: none; border-right: 1px solid var(--border); padding: 14px; font-family: var(--font-mono); font-size: 13px; line-height: 1.6; background: var(--bg); color: var(--text); resize: none; outline: none; }
+.plans-preview { overflow-y: auto; padding: 14px 18px; background: var(--surface); }
+.plans-outline { border-left: 1px solid var(--border); background: var(--surface); padding: 12px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+.plan-item { padding: 7px 9px; border-radius: 6px; border: 1px solid transparent; cursor: pointer; display: flex; flex-direction: column; gap: 2px; text-align: left; background: transparent; width: 100%; }
+.plan-item:hover { background: var(--surface-2); }
+.plan-item.active { background: color-mix(in srgb, var(--accent) 13%, transparent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
+.drop-zone { border: 1px dashed var(--border); border-radius: 7px; padding: 10px; text-align: center; font-size: 12px; color: var(--muted); }
+.drop-zone.dragover { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+
+/* Settings View */
+.tabs-bar { display: flex; gap: 4px; border-bottom: 1px solid var(--border); padding: 0 18px; background: var(--surface); flex-shrink: 0; }
+.tab-btn { border: none; border-bottom: 2px solid transparent; border-radius: 0; padding: 8px 13px; background: transparent; color: var(--muted); font-weight: 600; }
+.tab-btn.active { color: var(--accent); border-bottom-color: var(--accent); }
+.form-section { max-width: 720px; background: var(--surface); border: 1px solid var(--border); border-radius: 9px; padding: 16px 18px; margin-bottom: 14px; }
+.form-section h3 { margin: 0 0 12px; font-size: 15px; }
+.form-row { display: flex; flex-direction: column; gap: 4px; margin-bottom: 11px; }
+.form-row label { font-size: 12px; font-weight: 600; color: var(--muted); }
+.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+input[type="text"], input[type="number"], select, textarea { padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; font-size: 13px; }
+.check-row { display: flex; align-items: center; gap: 8px; margin: 7px 0; font-size: 13px; }
+
+/* Drawer */
+#drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(680px, 94vw); background: var(--surface); border-left: 1px solid var(--border); box-shadow: var(--shadow); display: flex; flex-direction: column; transform: translateX(102%); transition: transform .18s ease; z-index: 40; }
+#drawer.open { transform: translateX(0); }
+.drawer-head { padding: 12px 16px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.drawer-title { font-weight: 700; font-family: var(--font-mono); font-size: 13px; }
+.drawer-body { flex: 1; overflow-y: auto; padding: 14px 18px; font-size: 13.5px; line-height: 1.65; word-break: break-word; }
+.md-body h1, .md-body h2, .md-body h3, .md-body h4 { margin: 14px 0 6px; line-height: 1.3; }
+.md-body p, .md-body ul, .md-body ol { margin: 6px 0; }
+.md-body ul, .md-body ol { padding-left: 22px; }
+.md-body code { font-family: var(--font-mono); font-size: 12.5px; background: var(--surface-2); padding: 1px 5px; border-radius: 4px; }
+.md-body pre { background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; overflow-x: auto; margin: 8px 0; }
+.md-body pre code { background: none; padding: 0; }
+
+/* Diff / Session / Log inside Drawer */
+.diff-line { font-family: var(--font-mono); font-size: 12px; white-space: pre-wrap; padding: 0 6px; }
+.diff-add { background: var(--pass-bg); color: var(--pass-fg); }
+.diff-del { background: var(--fail-bg); color: var(--fail-fg); }
+.diff-hunk { color: var(--accent); font-weight: 600; }
+.chat-bubble { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; background: var(--bg); }
+.chat-bubble.out { background: var(--surface-2); border-color: color-mix(in srgb, var(--accent) 30%, var(--border)); }
+.chat-meta { font-size: 11.5px; font-family: var(--font-mono); color: var(--muted); margin-bottom: 6px; }
+
+/* Popover & Dialogs */
+.popover { position: absolute; top: 34px; right: 0; min-width: 240px; max-width: 90vw; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; box-shadow: var(--shadow); padding: 8px; z-index: 35; display: flex; flex-direction: column; gap: 4px; }
+.menu-btn { border: none; background: transparent; text-align: left; padding: 7px 10px; border-radius: 6px; width: 100%; }
+.menu-btn:hover:not(:disabled) { background: var(--surface-2); }
+.cmd-row { display: flex; align-items: center; gap: 8px; padding: 5px 0; }
+.cmd-code { flex: 1; font-family: var(--font-mono); font-size: 12px; background: var(--surface-2); padding: 4px 8px; border-radius: 4px; overflow-x: auto; white-space: nowrap; }
+
+dialog { border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--text); box-shadow: var(--shadow); padding: 18px 20px; width: min(560px, 94vw); max-height: 88vh; overflow-y: auto; }
+dialog::backdrop { background: rgba(0,0,0,.45); }
+dialog h3 { margin: 0 0 12px; font-size: 16px; }
+.wiz-steps { display: flex; gap: 8px; margin-bottom: 14px; font-size: 12.5px; }
+.wiz-step { flex: 1; text-align: center; padding: 5px; border-radius: 6px; background: var(--surface-2); color: var(--muted); font-weight: 600; }
+.wiz-step.active { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
+.preflight-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; margin-bottom: 6px; font-size: 12.5px; }
+.pf-ok { color: var(--pass-fg); } .pf-warn { color: var(--block-fg); } .pf-error { color: var(--fail-fg); }
+.help-layout { flex: 1; display: grid; grid-template-columns: 200px 1fr; min-height: 0; overflow: hidden; }
+.help-toc { border-right: 1px solid var(--border); background: var(--surface); padding: 14px 10px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+.help-toc-btn { border: none; background: transparent; text-align: left; padding: 6px 9px; border-radius: 6px; font-size: 13px; color: var(--muted); cursor: pointer; }
+.help-toc-btn:hover, .help-toc-btn.active { background: var(--surface-2); color: var(--accent); font-weight: 600; }
+.help-content { overflow-y: auto; padding: 20px 28px 48px; }
+.help-card { max-width: 840px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 18px 22px; margin-bottom: 16px; }
+.help-card h3 { margin: 0 0 10px; font-size: 16px; display: flex; align-items: center; gap: 8px; }
+.help-card h4 { margin: 14px 0 6px; font-size: 14px; color: var(--text); }
+.help-table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 13px; }
+.help-table th, .help-table td { border: 1px solid var(--border); padding: 7px 10px; text-align: left; vertical-align: top; }
+.help-table th { background: var(--surface-2); font-weight: 600; color: var(--muted); white-space: nowrap; }
+.help-tip { padding: 9px 12px; border-radius: 7px; border-left: 3px solid var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--surface-2)); font-size: 13px; margin: 10px 0; }
+.help-warn { padding: 9px 12px; border-radius: 7px; border-left: 3px solid var(--block-fg); background: var(--block-bg); color: var(--block-fg); font-size: 13px; margin: 10px 0; }
+.help-flow { font-family: var(--font-mono); font-size: 12.5px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 7px; padding: 12px 14px; overflow-x: auto; white-space: pre; line-height: 1.6; margin: 10px 0; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+
+#toast { position: fixed; bottom: 60px; right: 18px; background: var(--text); color: var(--bg); padding: 7px 14px; border-radius: 6px; font-size: 12.5px; opacity: 0; pointer-events: none; transition: opacity .15s; z-index: 60; }
+#toast.show { opacity: .94; }
+</style>
+</head>
+<body>
+<nav id="sidebar">
+  <div class="nav-brand"><span>duet</span></div>
+  <button class="nav-item" data-nav="projects">项目</button>
+  <button class="nav-item" data-nav="plans">方案</button>
+  <button class="nav-item" data-nav="run">运行台</button>
+  <button class="nav-item" data-nav="history">历史</button>
+  <button class="nav-item" data-nav="settings">设置</button>
+  <button class="nav-item" data-nav="help">帮助</button>
+  <div class="nav-spacer"></div>
+  <div id="nav-project-hint" class="nav-foot">未选择项目</div>
+</nav>
+
+<div class="shell">
+  <header>
+    <div class="top-row">
+      <span id="project-name" class="proj-name" title="">未选择项目</span>
+      <span class="sep">›</span>
+      <span id="plan-name" class="plan-name">未选择方案</span>
+      <span class="sep">·</span>
+      <span id="agents-pair" class="agents-pair">claude → codex</span>
+      <span class="sep">·</span>
+      <span id="round" class="round-label">第 0/5 轮</span>
+      <span id="status" class="pill" data-status="idle"><span class="pill-dot"></span><span id="status-text">空闲</span></span>
+      <span id="cache-summary" class="cache-summary" title="提示词缓存命中率（命中 token / 总输入 token）">缓存命中 实施 — · 验证 —</span>
+    </div>
+    <div class="header-sub">
+      <div id="stages" class="stages-bar" hidden></div>
+      <div class="toolbar">
+        <button id="btn-start" hidden>新任务</button>
+        <button id="btn-continue" hidden>继续</button>
+        <button id="btn-pause">本轮后暂停</button>
+        <button id="btn-stop" class="danger" title="建议优先用「本轮后暂停」">立即停止</button>
+        <button id="btn-more">更多 ▾</button>
+        <div id="more-popover" class="popover" hidden>
+          <button id="btn-open-session" class="menu-btn">会话（全往来与追问）</button>
+          <button id="btn-open-changes" class="menu-btn">查看任务改动</button>
+          <button id="btn-open-log" class="menu-btn">查看原始日志</button>
+          <button id="btn-takeover" class="menu-btn">复制终端接管命令</button>
+          <button id="btn-reset" class="menu-btn">归档并清空</button>
+        </div>
+        <div id="takeover-popover" class="popover" hidden></div>
+      </div>
+    </div>
+  </header>
+
+  <!-- View 1: Projects -->
+  <section id="view-projects" class="view" hidden>
+    <div class="view-scroll">
+      <div class="view-head">
+        <h2>项目</h2>
+        <div class="banner-actions">
+          <button id="btn-open-dir">打开已有目录</button>
+          <button id="btn-new-project" class="primary">新建项目</button>
+        </div>
+      </div>
+      <div id="projects-list" class="grid-cards"></div>
+    </div>
+  </section>
+
+  <!-- View 2: Plans -->
+  <section id="view-plans" class="view" hidden>
+    <div class="plans-layout">
+      <div class="plans-side">
+        <div class="banner-row"><strong>方案列表</strong><button id="btn-new-plan" class="sm primary">新建</button></div>
+        <div id="plans-list"></div>
+        <div id="plan-drop-zone" class="drop-zone">拖拽 .md 文件到此处导入</div>
+        <div id="other-md-box" hidden>
+          <div class="mono-sm" style="margin-bottom:4px">从其它文件导入：</div>
+          <div id="other-md-list"></div>
+        </div>
+      </div>
+      <div class="plans-main">
+        <div class="plans-bar">
+          <span id="plan-cur-name" class="mono-sm">未选择方案</span>
+          <span id="plan-ro-badge" class="badge blocked" hidden>运行中只读</span>
+          <div style="margin-left:auto;display:flex;gap:6px">
+            <button id="btn-save-plan" class="primary sm">保存 (⌘S)</button>
+            <button id="btn-run-this-plan" class="sm">用此方案启动</button>
+          </div>
+        </div>
+        <div class="plans-split">
+          <textarea id="plan-editor" class="plans-editor" placeholder="在此编写方案 Markdown…"></textarea>
+          <div id="plan-preview" class="plans-preview md-body"></div>
+        </div>
+      </div>
+      <div class="plans-outline">
+        <strong>阶段大纲</strong>
+        <div id="plan-outline-list" class="mono-sm">输入内容后自动识别阶段</div>
+        <strong style="margin-top:8px">方案体检</strong>
+        <div id="plan-warnings"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- View 3: Run Console -->
+  <section id="view-run" class="view">
+    <div id="next-banner" data-status="idle"></div>
+    <div class="run-grid">
+      <section class="pane-left">
+        <div class="pane-title"><span>时间线</span><span id="timeline-count"></span></div>
+        <div id="timeline"><div class="empty-hint">暂无轮次记录。点击「新任务」选择方案启动协作。</div></div>
+      </section>
+      <section class="pane-right">
+        <div class="live-box">
+          <div class="pane-title"><span id="live-title-implementer">实时 · 实施者 (claude)</span><span id="timer-implementer" class="live-timer">空闲</span></div>
+          <div id="live-implementer" class="live-log"><div class="live-empty">等待工具调用…</div></div>
+        </div>
+        <div class="live-box">
+          <div class="pane-title"><span id="live-title-verifier">实时 · 验证者 (codex)</span><span id="timer-verifier" class="live-timer">空闲</span></div>
+          <div id="live-verifier" class="live-log"><div class="live-empty">等待工具调用…</div></div>
+        </div>
+      </section>
+    </div>
+    <footer id="run-footer">
+      <select id="say-role" hidden><option value="implementer">问实施者</option><option value="verifier">问验证者</option></select>
+      <textarea id="composer" rows="1" data-mode="disabled" disabled placeholder="当前不可输入"></textarea>
+      <span class="key-hint">⌘/Ctrl+Enter 发送</span>
+      <button id="composer-send" class="primary" disabled>发送</button>
+    </footer>
+  </section>
+
+  <!-- View 4: History -->
+  <section id="view-history" class="view" hidden>
+    <div class="view-scroll" id="history-root"></div>
+  </section>
+
+  <!-- View 5: Settings -->
+  <section id="view-settings" class="view" hidden>
+    <div class="tabs-bar" id="settings-tabs">
+      <button class="tab-btn active" data-stab="project">项目设置</button>
+      <button class="tab-btn" data-stab="prompts">提示词</button>
+      <button class="tab-btn" data-stab="checks">检查命令</button>
+      <button class="tab-btn" data-stab="global">全局设置</button>
+    </div>
+    <div class="view-scroll" id="settings-body"></div>
+  </section>
+
+  <!-- View 6: Help -->
+  <section id="view-help" class="view" hidden>
+    <div class="help-layout">
+      <aside id="help-toc" class="help-toc"></aside>
+      <div id="help-content" class="help-content md-body"></div>
+    </div>
+  </section>
+</div>
+
+<!-- Shared Right Drawer -->
+<aside id="drawer" aria-hidden="true">
+  <div class="drawer-head">
+    <span id="drawer-title" class="drawer-title">详情</span>
+    <button id="drawer-close" class="sm">关闭</button>
+  </div>
+  <div class="tabs-bar">
+    <button id="tab-report" class="tab-btn active">回复</button>
+    <button id="tab-sent" class="tab-btn">发送</button>
+    <button id="tab-changes" class="tab-btn">改动</button>
+    <button id="tab-session" class="tab-btn">会话</button>
+    <button id="tab-log" class="tab-btn">日志</button>
+  </div>
+  <div id="drawer-toolbar" class="plans-bar" hidden></div>
+  <div id="drawer-body" class="drawer-body md-body"></div>
+</aside>
+
+<!-- 3-Step Start Wizard (#start-dialog) -->
+<dialog id="start-dialog">
+  <h3>启动新任务</h3>
+  <div class="wiz-steps">
+    <div class="wiz-step active" data-wstep="1">1. 选择方案</div>
+    <div class="wiz-step" data-wstep="2">2. 角色与模型</div>
+    <div class="wiz-step" data-wstep="3">3. 规则与预检</div>
+  </div>
+  <form id="start-form" method="dialog">
+    <div data-wpanel="1">
+      <div class="form-row">
+        <label for="dlg-plan">方案文件</label>
+        <select id="dlg-plan"></select>
+        <input id="dlg-plan-custom" type="text" placeholder="或输入方案路径，如 PLAN.md" hidden>
+      </div>
+      <div id="wiz-outline" class="mono-sm"></div>
+    </div>
+    <div data-wpanel="2" hidden>
+      <div class="banner-row" style="margin-bottom:10px">
+        <span id="wiz-env-summary" class="mono-sm">正在检测本机已安装的 Agent 与模型…</span>
+        <button type="button" id="btn-wiz-redetect" class="sm">重新检测</button>
+      </div>
+      <div class="form-row">
+        <label>实施者（CLI / 模型 / 权限）</label>
+        <div class="form-grid">
+          <select id="dlg-impl-cli"></select>
+          <select id="dlg-impl-model-sel"></select>
+        </div>
+        <input id="dlg-impl-model" type="text" placeholder="输入自定义模型 ID" hidden style="margin-top:6px">
+        <select id="dlg-impl-preset" style="margin-top:6px">
+          <option value="standard">权限：标准（推荐）</option>
+          <option value="full">权限：完全放开</option>
+          <option value="custom">权限：自定义参数</option>
+        </select>
+        <input id="dlg-impl-args" type="text" placeholder="自定义参数（空格分隔）" hidden style="margin-top:6px">
+      </div>
+      <div class="form-row">
+        <label>验证者（CLI / 模型 / 权限）</label>
+        <div class="form-grid">
+          <select id="dlg-verify-cli"></select>
+          <select id="dlg-verify-model-sel"></select>
+        </div>
+        <input id="dlg-verify-model" type="text" placeholder="输入自定义模型 ID" hidden style="margin-top:6px">
+        <select id="dlg-verify-preset" style="margin-top:6px">
+          <option value="standard">权限：标准（推荐）</option>
+          <option value="full">权限：完全放开</option>
+          <option value="custom">权限：自定义参数</option>
+        </select>
+        <input id="dlg-verify-args" type="text" placeholder="自定义参数（空格分隔）" hidden style="margin-top:6px">
+      </div>
+      <div class="mono-sm" style="margin-bottom:8px">Agent 与可选模型均自动从本机系统配置与各 CLI 动态探测（含 Magpie 等路由配置）；如需临时指定其它模型，可选「自定义模型名…」。</div>
+      <div id="wiz-same-cli-warn" class="event-note warning" hidden>实施者与验证者使用了相同的 CLI 和模型，建议搭配不同模型以降低偏差相关性。</div>
+    </div>
+    <div data-wpanel="3" hidden>
+      <div class="form-row"><label for="dlg-rounds">每阶段轮次上限</label><input id="dlg-rounds" type="number" min="1" max="99" value="5"></div>
+      <div class="form-row">
+        <label>暂停策略</label>
+        <label class="check-row"><input type="radio" name="pause_mode" value="never"> 从不暂停</label>
+        <label class="check-row"><input type="radio" name="pause_mode" value="stage" checked> 仅阶段切换时（推荐用于多阶段）</label>
+        <label class="check-row"><input type="radio" name="pause_mode" value="every"> 每次转交前暂停</label>
+      </div>
+      <div class="form-row">
+        <div class="banner-row"><label>启动前预检</label><button type="button" id="btn-wiz-ping" class="sm">连通性测试</button></div>
+        <div id="wiz-preflight"></div>
+      </div>
+      <div class="form-row"><label>等价命令摘要</label><code id="wiz-cmd-summary" class="cmd-code"></code></div>
+    </div>
+    <div class="dialog-actions">
+      <button type="button" id="dlg-cancel">取消</button>
+      <button type="button" id="wiz-prev" hidden>上一步</button>
+      <button type="button" id="wiz-next" class="primary">下一步</button>
+      <button type="submit" id="wiz-submit" class="primary" hidden>归档旧记录并开始</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="rounds-dialog">
+  <h3>增加轮次继续</h3>
+  <form id="rounds-form" method="dialog">
+    <div class="form-row"><label for="dlg-add-rounds">再给几轮</label><input id="dlg-add-rounds" type="number" min="1" max="50" value="2"></div>
+    <div class="dialog-actions"><button type="button" id="dlg-rounds-cancel">取消</button><button type="submit" class="primary">继续运行</button></div>
+  </form>
+</dialog>
+
+<dialog id="archive-dialog">
+  <h3>归档并清空当前任务</h3>
+  <p class="mono-sm">当前任务的记录会移动到 .duet/archive/，随时可以在「历史」视图中只读回看。</p>
+  <div class="dialog-actions">
+    <button type="button" id="dlg-archive-cancel">取消</button>
+    <button type="button" id="dlg-archive-ok" class="primary">确认归档</button>
+  </div>
+</dialog>
+
+<dialog id="new-project-dialog">
+  <h3>新建项目</h3>
+  <form id="new-project-form" method="dialog">
+    <div class="form-row"><label>所在根目录</label><select id="np-root"></select></div>
+    <div class="form-row"><label>项目目录名</label><input id="np-name" type="text" placeholder="例如 duet-trial-cron" required></div>
+    <div class="form-row">
+      <label>初始方案模板</label>
+      <select id="np-template">
+        <option value="cron-next">课题 cron-next（3 阶段，推荐试验）</option>
+        <option value="multistage">空白多阶段方案</option>
+        <option value="blank">空白单阶段方案</option>
+        <option value="">不创建方案文件</option>
+      </select>
+    </div>
+    <label class="check-row"><input id="np-git" type="checkbox" checked> 初始化 git 仓库并创建首次提交</label>
+    <div class="dialog-actions"><button type="button" id="np-cancel">取消</button><button type="submit" class="primary">创建并打开</button></div>
+  </form>
+</dialog>
+
+<dialog id="open-dir-dialog">
+  <h3>打开已有目录</h3>
+  <div class="form-row"><label>根目录</label><select id="od-root"></select></div>
+  <div id="od-crumb" class="mono-sm" style="margin-bottom:8px"></div>
+  <div id="od-list" style="max-height:260px;overflow-y:auto;border:1px solid var(--border);border-radius:6px;padding:6px"></div>
+  <div class="dialog-actions">
+    <button type="button" id="od-cancel">取消</button>
+    <button type="button" id="od-open-cur" class="primary">打开当前目录</button>
+  </div>
+</dialog>
+
+<div id="toast"></div>
+
+<script>
+(() => {
+  "use strict";
+  const TOKEN = (document.querySelector('meta[name="duet-token"]') || {}).content || "";
+  const DEFAULT_PID = (document.querySelector('meta[name="duet-default-pid"]') || {}).content || "";
+  const $ = (id) => document.getElementById(id);
+
+  function el(tag, attrs, ...children) {
+    const node = document.createElement(tag);
+    if (attrs) for (const [k, v] of Object.entries(attrs)) {
+      if (v == null || v === false) continue;
+      if (k === "className") node.className = v;
+      else if (k === "onClick") node.addEventListener("click", v);
+      else if (k === "onInput") node.addEventListener("input", v);
+      else if (k === "onChange") node.addEventListener("change", v);
+      else if (k === "disabled" && v === true) node.disabled = true;
+      else if (k === "checked" && v === true) node.checked = true;
+      else if (k === "value") node.value = String(v);
+      else node.setAttribute(k, String(v));
+    }
+    for (const c of children) if (c != null) node.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
+    return node;
+  }
+
+  // AC-U7: escape HTML FIRST; innerHTML is used ONLY on the escaped+formatted output of renderMarkdown
+  function escapeHtml(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+  function formatInline(escaped) {
+    const codeTokens = [];
+    let s = escaped.replace(/`([^`\n]+)`/g, (_, c) => {
+      codeTokens.push("<code>" + c + "</code>");
+      return "\x00C" + (codeTokens.length - 1) + "\x00";
+    });
+    s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    return s.replace(/\x00C(\d+)\x00/g, (_, i) => codeTokens[Number(i)]);
+  }
+  function renderMarkdown(raw) {
+    const escaped = escapeHtml(raw);
+    const lines = escaped.replace(/\r\n/g, "\n").split("\n");
+    const out = [];
+    let inCode = false, codeBuf = [], listTag = "";
+    const closeList = () => { if (listTag) { out.push("</" + listTag + ">"); listTag = ""; } };
+    for (const line of lines) {
+      if (line.startsWith("```")) {
+        closeList();
+        if (inCode) { out.push("<pre><code>" + codeBuf.join("\n") + "</code></pre>"); codeBuf = []; inCode = false; }
+        else inCode = true;
+        continue;
+      }
+      if (inCode) { codeBuf.push(line); continue; }
+      const hm = line.match(/^(#{1,4})\s+(.+)$/);
+      if (hm) { closeList(); out.push("<h" + hm[1].length + ">" + formatInline(hm[2]) + "</h" + hm[1].length + ">"); continue; }
+      const ul = line.match(/^\s*[-*]\s+(.+)$/);
+      if (ul) { if (listTag !== "ul") { closeList(); listTag = "ul"; out.push("<ul>"); } out.push("<li>" + formatInline(ul[1]) + "</li>"); continue; }
+      const ol = line.match(/^\s*\d+\.\s+(.+)$/);
+      if (ol) { if (listTag !== "ol") { closeList(); listTag = "ol"; out.push("<ol>"); } out.push("<li>" + formatInline(ol[1]) + "</li>"); continue; }
+      closeList();
+      if (line.trim()) out.push("<p>" + formatInline(line) + "</p>");
+    }
+    closeList();
+    if (inCode) out.push("<pre><code>" + codeBuf.join("\n") + "</code></pre>");
+    return out.join("\n");
+  }
+
+  function setMarkdown(target, raw) {
+    target.innerHTML = renderMarkdown(raw || "");
+  }
+
+  function toast(msg) {
+    const t = $("toast");
+    t.textContent = msg;
+    t.classList.add("show");
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => t.classList.remove("show"), 2200);
+  }
+
+  async function api(method, url, body) {
+    const opts = { method, headers: { "X-Duet-Token": TOKEN } };
+    if (body !== undefined) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    const r = await fetch(url, opts);
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || ("请求失败 (" + r.status + ")"));
+    return data;
+  }
+
+  const fmtK = (n) => n >= 1000 ? (n / 1000).toFixed(1) + "k" : String(n || 0);
+  const fmtHit = (u) => (u && u.in > 0) ? Math.round((u.cached || 0) / u.in * 100) + "%" : "—";
+  const fmtClock = (sec) => { const s = Math.max(0, Math.floor(sec)); return String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0"); };
+
+  const Duet = window.Duet = {
+    TOKEN, DEFAULT_PID, $, el, setMarkdown, toast, api, fmtK, fmtHit, fmtClock,
+    CN: { implementer: "实施者", verifier: "验证者" },
+    STATUS_TEXT: { idle: "空闲", running: "运行中", waiting: "等待确认", blocked: "受阻", stopped: "已停止", max_rounds: "达到上限", done: "已完成", error: "出错" },
+    pid: DEFAULT_PID || "",
+    view: "run",
+    apiBase(pid) { const p = pid || Duet.pid; return p ? ("/api/p/" + encodeURIComponent(p)) : "/api"; },
+    go(hash) { location.hash = hash; }
+  };
+})();
+</script>
+<script src="/ui/run.js"></script>
+<script src="/ui/help.js"></script>
+<script src="/ui/views.js"></script>
+</body>
+</html>

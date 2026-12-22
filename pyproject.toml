@@ -1,0 +1,14 @@
+[tool.ruff]
+# 静态检查：python3 -m ruff check .      格式化：python3 -m ruff format .
+line-length = 130
+target-version = "py39"
+extend-exclude = [".workbuddy"]
+
+[tool.ruff.lint]
+# E/F/W 基础错误与风格，I 导入排序，B 常见缺陷，UP 现代写法
+select = ["E", "F", "W", "I", "B", "UP"]
+# B905（zip 需显式 strict=）要求 Python 3.10+，本项目需保持 3.9 兼容
+ignore = ["B905"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["duet", "duet_core", "duet_projects", "duet_server", "duet_testutil"]

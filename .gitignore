@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+.ruff_cache/
+
+# duet 运行数据
+.duet/
+
+# 助手工作区记录（非项目内容）
+.workbuddy/
+
+# 系统文件
+.DS_Store
