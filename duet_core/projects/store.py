@@ -186,6 +186,17 @@ def register_project(path: Path, allow_outside_roots: bool = False) -> dict:
         return dict(entry)
 
 
+def unregister_project(pid: str) -> bool:
+    """从项目注册表移除指定项目（不删除磁盘上的任何文件）。"""
+    with _store_lock:
+        items = load_projects()
+        kept = [x for x in items if x.get("id") != pid]
+        if len(kept) == len(items):
+            return False
+        _save_projects(kept)
+        return True
+
+
 def is_git_repo(workdir: Path) -> bool:
     try:
         r = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=workdir, capture_output=True, text=True, timeout=3)

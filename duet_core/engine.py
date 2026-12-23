@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from .adapters import ADAPTERS, is_transient_error
-from .common import CN, ROLES, Cancelled, TurnError, _lock, die, out
+from .common import CN, ROLES, Cancelled, TurnError, die, out
 from .events import ConsoleInteraction, EventBus, Interaction, read_events
 from .gitops import git_diff_trees, git_snapshot_tree, snapshot
 from .state import (
@@ -39,6 +39,7 @@ class Team:
         bus: EventBus | None = None,
         interaction: Interaction | None = None,
     ):
+        self._lock = threading.RLock()
         self.wd, self.cfg, self.st = workdir, cfg, state
         if pause_mode in ("never", "stage", "every"):
             self.pause_mode = pause_mode
@@ -83,6 +84,10 @@ class Team:
             state["agents"][r] = cfg[r]["cli"]
             models[r] = cfg[r].get("model") or ""
 
+    def snapshot_state(self) -> dict:
+        with self._lock:
+            return json.loads(json.dumps(self.st))
+
     @property
     def multi_stage(self) -> bool:
         return len(self.st.get("stages") or []) >= 2
@@ -115,22 +120,22 @@ class Team:
         self._pause_once = True
 
     def add_note(self, text: str) -> None:
-        with _lock:
+        with self._lock:
             self._queued_notes.append(text)
 
     def pending_notes(self) -> list[str]:
-        with _lock:
+        with self._lock:
             return list(self._queued_notes)
 
     def remove_note(self, idx: int) -> bool:
-        with _lock:
+        with self._lock:
             if 0 <= idx < len(self._queued_notes):
                 self._queued_notes.pop(idx)
                 return True
             return False
 
     def _drain_notes(self) -> str:
-        with _lock:
+        with self._lock:
             notes = list(self._queued_notes)
             self._queued_notes.clear()
         return "".join(f"\n【人类补充】\n{n}\n" for n in notes)
@@ -143,13 +148,14 @@ class Team:
 
     # ---- 持久化
     def save(self):
-        save_state(self.dd, self.st)
+        with self._lock:
+            save_state(self.dd, self.st)
 
     def rel(self, p):
         return os.path.relpath(p, self.wd)
 
     def _next_label(self, base: str) -> str:
-        with _lock:
+        with self._lock:
             rounds = self.dd / "rounds"
             cand = base
             n = 2
@@ -163,7 +169,8 @@ class Team:
         """调用 agent；疑似临时故障时自动重试（次数见 cfg["cli_retries"]），每次重试都使用进入本轮时的会话。"""
         retries = max(0, int(self.cfg.get("cli_retries", 2)))
         base_delay = max(0.0, float(self.cfg.get("retry_delay_sec", 3)))
-        session = self.st["sessions"].get(role)
+        with self._lock:
+            session = self.st["sessions"].get(role)
         attempts = []
         for attempt in range(retries + 1):
             if self._stop_event.is_set():
@@ -183,14 +190,15 @@ class Team:
                 raise Cancelled()
         return attempts
 
-    def turn(self, role, msg, label, rnd=None, kind="handoff"):
+    def turn(self, role, msg, label, rnd=None, kind="handoff", parallel: bool = False):
         if self._stop_event.is_set():
             raise Cancelled()
         ag = self.agents[role]
         actual_label = self._next_label(label)
         sent_name = f"{actual_label}.in.md"
         (self.dd / "rounds" / sent_name).write_text(msg, encoding="utf-8")
-        turn_rnd = self.st["round"] if rnd is None else rnd
+        with self._lock:
+            turn_rnd = self.st["round"] if rnd is None else rnd
         self.bus.emit(
             "turn_started",
             label=actual_label,
@@ -210,8 +218,16 @@ class Team:
         attempts = self._call_agent(ag, role, msg, sent_name, on_act)
         res = attempts[-1]
         after_tree = git_snapshot_tree(self.wd) if before_tree else None
-        changes = git_diff_trees(self.wd, before_tree, after_tree) if (before_tree and after_tree) else []
-        with _lock:
+        raw_changes = git_diff_trees(self.wd, before_tree, after_tree) if (before_tree and after_tree) else []
+        changes = raw_changes
+        if parallel and raw_changes:
+            # 并行首轮两角色共享工作区，按职责目录过滤避免把对方同期改动混入本轮卡片
+            tprefix = self.cfg["tests_dir"].strip("/").replace("\\", "/") + "/"
+            if role == "implementer":
+                changes = [c for c in raw_changes if not c["path"].startswith(tprefix)]
+            elif role == "verifier":
+                changes = [c for c in raw_changes if c["path"].startswith(tprefix)]
+        with self._lock:
             for a in attempts:
                 if a["session"]:
                     self.st["sessions"][role] = a["session"]
@@ -225,21 +241,22 @@ class Team:
                     "before": before_tree,
                     "after": after_tree,
                     "changes": changes,
+                    "parallel": bool(parallel),
                 }
             self.save()
         if res["error"]:
-            with _lock:
+            with self._lock:
                 self.st["last_error"] = {"role": role, "label": actual_label, "message": res["error"]}
                 self.save()
             raise TurnError(f"{CN[role]} 本轮失败：{res['error']}\n  原始日志：{self.rel(res['raw'])}")
-        with _lock:
+        with self._lock:
             self.st["last_error"] = None
             self.save()
         text = res["text"].strip() or "(空回复)"
         report_name = f"{actual_label}.md"
         path = self.dd / "rounds" / report_name
         path.write_text(text + "\n", encoding="utf-8")
-        with _lock, open(self.dd / "transcript.md", "a", encoding="utf-8") as f:
+        with self._lock, open(self.dd / "transcript.md", "a", encoding="utf-8") as f:
             f.write(f"\n\n## {actual_label} → {CN[role]}\n\n{msg}\n\n## {actual_label} ← {CN[role]}\n\n{text}\n")
         lines = text.splitlines()
         turn_status = final_marker(STATUS_RE, text) if role == "implementer" else None
@@ -260,6 +277,7 @@ class Team:
             total_lines=len(lines),
             kind=kind,
             changes=changes,
+            parallel=bool(parallel),
         )
         return text, path
 
@@ -274,16 +292,18 @@ class Team:
         extra = self._drain_notes()
         if extra:
             msg = msg + extra
-        self.st["pending"] = {"role": role, "msg": msg, "round": rnd, "kind": kind}
-        self.st["status"] = "running"
-        self.st["blocked_role"] = None
-        self.st["waiting"] = None
-        self.save()
+        with self._lock:
+            self.st["pending"] = {"role": role, "msg": msg, "round": rnd, "kind": kind}
+            self.st["status"] = "running"
+            self.st["blocked_role"] = None
+            self.st["waiting"] = None
+            self.save()
         self.bus.emit("handoff", to=role, round=rnd, kind=kind)
 
     def block(self, role):
-        self.st.update(status="blocked", blocked_role=role, pending=None, waiting=None)
-        self.save()
+        with self._lock:
+            self.st.update(status="blocked", blocked_role=role, pending=None, waiting=None)
+            self.save()
 
     def after_impl(self, text, path, rnd, notes=""):
         if final_marker(STATUS_RE, text) == "BLOCKED":
@@ -305,29 +325,32 @@ class Team:
         if v == "PASS":
             if self.multi_stage:
                 rep_rel = self.rel(path)
-                self.st.setdefault("stage_log", []).append(
-                    {
-                        "stage": self.stage_num,
-                        "title": self.stage_title,
-                        "rounds": rnd,
-                        "report": rep_rel,
-                    }
-                )
+                with self._lock:
+                    self.st.setdefault("stage_log", []).append(
+                        {
+                            "stage": self.stage_num,
+                            "title": self.stage_title,
+                            "rounds": rnd,
+                            "report": rep_rel,
+                        }
+                    )
                 self.bus.emit("stage_passed", stage=self.stage_num, title=self.stage_title, rounds=rnd, report=rep_rel)
                 if self.stage_num < self.stage_total:
-                    self.st.update(
-                        stage=self.stage_num + 1,
-                        phase="bootstrap",
-                        round=0,
-                        boot={},
-                        pending=None,
-                        waiting=None,
-                        status="running",
-                    )
-                    self.save()
+                    with self._lock:
+                        self.st.update(
+                            stage=self.stage_num + 1,
+                            phase="bootstrap",
+                            round=0,
+                            boot={},
+                            pending=None,
+                            waiting=None,
+                            status="running",
+                        )
+                        self.save()
                     return
-            self.st.update(status="done", pending=None, waiting=None, final_report=str(path))
-            self.save()
+            with self._lock:
+                self.st.update(status="done", pending=None, waiting=None, final_report=str(path))
+                self.save()
         elif v == "FAIL":
             self.set_pending(
                 "implementer",
@@ -363,25 +386,29 @@ class Team:
             "stage_switch": is_stage_switch,
             "prev_stage": prev_stage,
         }
-        self.st["status"] = "waiting"
-        self.st["waiting"] = waiting_info
-        self.save()
+        with self._lock:
+            self.st["status"] = "waiting"
+            self.st["waiting"] = waiting_info
+            self.save()
         self.bus.emit("waiting", **waiting_info)
         ans = self.interaction.gate(desc, to, rnd)
         if self._stop_event.is_set():
             raise Cancelled()
         if ans is None:
-            self.st["waiting"] = None
-            self.st["status"] = "stopped"
-            self.save()
+            with self._lock:
+                self.st["waiting"] = None
+                self.st["status"] = "stopped"
+                self.save()
             return None
-        self.st["waiting"] = None
-        self.st["status"] = "running"
-        self.save()
+        with self._lock:
+            self.st["waiting"] = None
+            self.st["status"] = "running"
+            self.save()
         return ans
 
     def build_bootstrap_msgs(self) -> dict[str, str]:
-        st = self.st
+        with self._lock:
+            boot_note = self.st.get("boot_note")
         if self.multi_stage and self.stage_num >= 2:
             stage_obj = self.stages_data[self.stage_num - 1]
             kw = dict(
@@ -414,17 +441,18 @@ class Team:
                 )
                 for r in ROLES
             }
-        if st.get("boot_note"):
-            msgs = {r: m + f"\n【人类补充】\n{st['boot_note']}\n" for r, m in msgs.items()}
+        if boot_note:
+            msgs = {r: m + f"\n【人类补充】\n{boot_note}\n" for r, m in msgs.items()}
         return msgs
 
     def bootstrap(self):
         st = self.st
-        todo = [r for r in ROLES if r not in st["boot"]]
+        with self._lock:
+            todo = [r for r in ROLES if r not in st["boot"]]
+            prev_stage = (st.get("stage_log") or [None])[-1] if (self.multi_stage and self.stage_num >= 2) else None
         note = ""
         if todo:
             is_switch = self.multi_stage and self.stage_num >= 2
-            prev_stage = (st.get("stage_log") or [None])[-1] if is_switch else None
             if is_switch and prev_stage:
                 desc = (
                     f"「{prev_stage['title']}」已通过（{prev_stage['rounds']} 轮）→ "
@@ -437,9 +465,15 @@ class Team:
             note = self.gate(desc, to="both", rnd=1, is_stage_switch=is_switch, prev_stage=prev_stage)
             if note is None:
                 return False
-        if self.multi_stage and st.get("_announced_stage") != self.stage_num:
-            st["_announced_stage"] = self.stage_num
+        announce_stage = False
+        with self._lock:
+            if int(st.get("round") or 0) < 1:
+                st["round"] = 1
+            if self.multi_stage and st.get("_announced_stage") != self.stage_num:
+                st["_announced_stage"] = self.stage_num
+                announce_stage = True
             self.save()
+        if announce_stage:
             self.bus.emit("stage_started", stage=self.stage_num, total=self.stage_total, title=self.stage_title)
         msgs = self.build_bootstrap_msgs()
         extra = self._drain_notes()
@@ -451,12 +485,15 @@ class Team:
         labels = {"implementer": f"{pfx}R01-implementer", "verifier": f"{pfx}R00-verifier-tests"}
         kinds = {"implementer": "bootstrap", "verifier": "tests"}
         rnds = {"implementer": 1, "verifier": 0}
+        tdir = self.wd / self.cfg["tests_dir"]
+        before_existing_tests = snapshot(tdir)
+        is_parallel = len(todo) > 1
         errors = []
 
         def work(r):
             try:
-                _, path = self.turn(r, msgs[r], labels[r], rnd=rnds[r], kind=kinds[r])
-                with _lock:
+                _, path = self.turn(r, msgs[r], labels[r], rnd=rnds[r], kind=kinds[r], parallel=is_parallel)
+                with self._lock:
                     st["boot"][r] = str(path)
                     self.save()
             except BaseException as e:  # noqa: BLE001
@@ -475,69 +512,105 @@ class Team:
         vtext = Path(st["boot"]["verifier"]).read_text(encoding="utf-8")
         if not TESTS_RE.search(vtext):
             self.bus.emit("warning", message="验证者的建测试汇报中没有 `TESTS: READY`，请留意其测试计划。")
-        st.pop("boot_note", None)
-        st.update(phase="loop", round=1)
-        ipath = Path(st["boot"]["implementer"])
-        self.after_impl(ipath.read_text(encoding="utf-8"), ipath, 1)
+        boot_notes = ""
+        if before_existing_tests and "implementer" in todo:
+            after_tests = snapshot(tdir)
+            modified_existing = sorted(k for k in before_existing_tests if after_tests.get(k) != before_existing_tests[k])
+            if modified_existing:
+                self.bus.emit(
+                    "warning",
+                    message=(
+                        f"首轮期间既有验收测试文件（{self.cfg['tests_dir']}/）发生变更："
+                        f"{', '.join(modified_existing[:8])}；请留意是否被实施者改动"
+                    ),
+                )
+                boot_notes = (
+                    "⚠ 提示：本阶段首轮期间，既有验收测试文件发生变更："
+                    + ", ".join(modified_existing[:20])
+                    + "。若非你本人按方案调整，请检查是否被实施者改动。\n"
+                )
+        with self._lock:
+            st.pop("boot_note", None)
+            st.update(phase="loop", round=1)
+            ipath = Path(st["boot"]["implementer"])
+            self.save()
+        self.after_impl(ipath.read_text(encoding="utf-8"), ipath, 1, boot_notes)
         return True
 
     def loop(self, max_rounds):
         st = self.st
         self.max_rounds = int(max_rounds)
-        st["max_rounds"] = self.max_rounds
-        st["pause_mode"] = self.pause_mode
-        st["pause_each"] = self.pause_each
-        if not st.get("base_tree"):
-            bt = git_snapshot_tree(self.wd)
-            if bt:
-                st["base_tree"] = bt
-        self.save()
+        with self._lock:
+            st["max_rounds"] = self.max_rounds
+            st["pause_mode"] = self.pause_mode
+            st["pause_each"] = self.pause_each
+            if not st.get("base_tree"):
+                bt = git_snapshot_tree(self.wd)
+                if bt:
+                    st["base_tree"] = bt
+            self.save()
+            plan_rel = self.rel(st["plan"])
+            stages_list = list(st.get("stages") or [])
         self.bus.emit(
             "run_started",
-            plan=self.rel(st["plan"]),
+            plan=plan_rel,
             implementer=self.cfg["implementer"]["cli"],
             verifier=self.cfg["verifier"]["cli"],
             max_rounds=self.max_rounds,
             pause_each=self.pause_each,
             pause_mode=self.pause_mode,
             stage=self.stage_num,
-            stages=list(st.get("stages") or []),
+            stages=stages_list,
         )
         try:
             while True:
                 if self._stop_event.is_set():
                     raise Cancelled()
-                if st["status"] == "done":
-                    self.bus.emit("run_finished", status="done", round=st["round"], usage=st["usage"])
+                with self._lock:
+                    cur_status = st["status"]
+                    cur_round = st["round"]
+                    cur_usage = json.loads(json.dumps(st["usage"]))
+                    cur_phase = st["phase"]
+                    cur_blocked = st.get("blocked_role")
+                if cur_status == "done":
+                    self.bus.emit("run_finished", status="done", round=cur_round, usage=cur_usage)
                     return 0
-                if st["status"] == "blocked":
-                    r = st["blocked_role"]
+                if cur_status == "blocked":
+                    r = cur_blocked
                     self.bus.emit("blocked", role=r)
                     ans = self.interaction.blocked(r)
                     if self._stop_event.is_set():
                         raise Cancelled()
                     if not ans:
-                        self.bus.emit("run_finished", status="blocked", round=st["round"], usage=st["usage"])
+                        self.bus.emit("run_finished", status="blocked", round=cur_round, usage=cur_usage)
                         return 3
-                    self.set_pending(r, f"【人类回复】\n{ans}\n", st["round"], kind="human")
+                    self.set_pending(r, f"【人类回复】\n{ans}\n", cur_round, kind="human")
                     continue
-                if st["phase"] == "bootstrap":
+                if cur_phase == "bootstrap":
                     if not self.bootstrap():
-                        self.bus.emit("run_finished", status="stopped", round=st["round"], usage=st["usage"])
+                        with self._lock:
+                            r_now, u_now = st["round"], json.loads(json.dumps(st["usage"]))
+                        self.bus.emit("run_finished", status="stopped", round=r_now, usage=u_now)
                         return 0
                     continue
-                p = st["pending"]
+                with self._lock:
+                    p = dict(st["pending"])
                 if p["role"] == "implementer" and p["round"] > self.max_rounds:
-                    st["status"] = "max_rounds"
-                    st["waiting"] = None
-                    self.save()
-                    self.bus.emit("run_finished", status="max_rounds", round=st["round"], usage=st["usage"])
+                    with self._lock:
+                        st["status"] = "max_rounds"
+                        st["waiting"] = None
+                        self.save()
+                        r_now, u_now = st["round"], json.loads(json.dumps(st["usage"]))
+                    self.bus.emit("run_finished", status="max_rounds", round=r_now, usage=u_now)
                     return 2
                 note = self.gate(f"转交给{CN[p['role']]}（{self.where(p['round'])}）", to=p["role"], rnd=p["round"])
                 if note is None:
-                    self.bus.emit("run_finished", status="stopped", round=st["round"], usage=st["usage"])
+                    with self._lock:
+                        r_now, u_now = st["round"], json.loads(json.dumps(st["usage"]))
+                    self.bus.emit("run_finished", status="stopped", round=r_now, usage=u_now)
                     return 0
-                p = st["pending"]
+                with self._lock:
+                    p = dict(st["pending"])
                 extra = self._drain_notes()
                 msg = p["msg"] + extra + (f"\n【人类补充】\n{note}\n" if note else "")
                 role, rnd = p["role"], p["round"]
@@ -545,7 +618,9 @@ class Team:
                 tdir = self.wd / self.cfg["tests_dir"]
                 before = snapshot(tdir) if role == "implementer" else None
                 text, path = self.turn(role, msg, label, rnd=rnd, kind=p["kind"])
-                st["round"] = rnd
+                with self._lock:
+                    st["round"] = rnd
+                    self.save()
                 if role == "implementer":
                     after = snapshot(tdir)
                     changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
@@ -563,26 +638,32 @@ class Team:
                 else:
                     self.after_verify(text, path, rnd, reminded=p["kind"] == "remind")
         except Cancelled:
-            st["status"] = "stopped"
-            st["waiting"] = None
-            self.save()
+            with self._lock:
+                st["status"] = "stopped"
+                st["waiting"] = None
+                self.save()
+                r_now, u_now = st["round"], json.loads(json.dumps(st["usage"]))
             self.bus.emit("stopped", reason="user")
-            self.bus.emit("run_finished", status="stopped", round=st["round"], usage=st["usage"])
+            self.bus.emit("run_finished", status="stopped", round=r_now, usage=u_now)
             return 0
         except TurnError as e:
-            st["status"] = "error"
-            st["waiting"] = None
-            self.save()
+            with self._lock:
+                st["status"] = "error"
+                st["waiting"] = None
+                self.save()
+                r_now, u_now = st["round"], json.loads(json.dumps(st["usage"]))
             self.bus.emit("error", message=str(e))
-            self.bus.emit("run_finished", status="error", round=st["round"], usage=st["usage"])
+            self.bus.emit("run_finished", status="error", round=r_now, usage=u_now)
             return 1
         except KeyboardInterrupt:
             self.cancel()
-            st["status"] = "stopped"
-            st["waiting"] = None
-            self.save()
+            with self._lock:
+                st["status"] = "stopped"
+                st["waiting"] = None
+                self.save()
+                r_now, u_now = st["round"], json.loads(json.dumps(st["usage"]))
             self.bus.emit("stopped", reason="interrupt")
-            self.bus.emit("run_finished", status="stopped", round=st["round"], usage=st["usage"])
+            self.bus.emit("run_finished", status="stopped", round=r_now, usage=u_now)
             return 130
 
 

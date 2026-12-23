@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256">
+  <rect width="64" height="64" rx="16" fill="#d97757"/>
+  <!-- Upper & lower left wing bars forming subtle T with the primary track -->
+  <path d="M22.5 13.5 H44 L41.8 18.8 H20.2 Z" fill="#f5d2c0" opacity=".92"/>
+  <path d="M18.8 22.4 H32.2 L30.2 27.6 H16.5 Z" fill="#f5d2c0" opacity=".92"/>
+  <!-- Primary track (Implementer) -->
+  <path d="M9.5 49.5 L23 37.6 C26.6 34.4 28.2 29.8 30.2 24.4 C32.6 17.6 37 13.5 45.2 13.5 L43 18.8 C38.6 18.8 36 21.4 34 26.8 C31.7 33 29.8 38.2 25.4 42 L13.2 53 Z" fill="#faf9f5"/>
+  <!-- Companion parallel track (Verifier) -->
+  <path d="M17.5 53 L28.4 43.3 C32.4 39.7 34.2 35 36.2 29.6 C38 24.6 40.6 22.4 46.5 22.4 H50.8 L48.6 27.6 H46.5 C43.3 27.6 41.8 28.9 40.3 32.9 C38 39 36 43.8 31.4 47.9 L25.6 53 Z" fill="#f5d2c0" opacity=".95"/>
+  <!-- Synchronized progress node -->
+  <circle cx="51.2" cy="16.1" r="3.1" fill="#faf9f5"/>
+</svg>

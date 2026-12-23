@@ -12,7 +12,7 @@ import threading
 import time
 from pathlib import Path
 
-from ..adapters import ADAPTERS
+from ..adapters import ADAPTERS, CLI_DEFAULT_ARGS
 from ..common import CN, ROLES
 from .store import is_git_repo, load_settings
 
@@ -22,6 +22,16 @@ PERMISSION_PRESETS = {
     "agy": {"standard": None, "full": ["--dangerously-skip-permissions"]},
     "opencode": {"standard": None, "full": ["--auto"]},
     "gemini": {"standard": None, "full": ["--yolo"]},
+}
+
+# 各 CLI 权限档位的真实参数与风险元信息：agy / opencode / gemini 无头模式默认即为全放开权限
+PRESET_INFO = {
+    cli: {
+        "standard_args": list(CLI_DEFAULT_ARGS.get(cli, [])),
+        "full_args": list(PERMISSION_PRESETS[cli]["full"]),
+        "standard_is_full": list(CLI_DEFAULT_ARGS.get(cli, [])) == list(PERMISSION_PRESETS[cli]["full"]),
+    }
+    for cli in PERMISSION_PRESETS
 }
 
 KNOWN_CLI_ORDER = tuple(ADAPTERS.keys())
@@ -320,6 +330,7 @@ def detect_env(cfg: dict | None = None, force: bool = False, workdir: Path | Non
 
     res["_agents"] = [cli for cli in KNOWN_CLI_ORDER if res[cli]["found"]]
     res["_all_adapters"] = list(KNOWN_CLI_ORDER)
+    res["_presets"] = PRESET_INFO
     res["_other_detected"] = [{"id": c, "path": shutil.which(c)} for c in OTHER_CODING_CLIS if shutil.which(c)]
     with _env_lock:  # 强制探测的结果同样写回缓存
         if len(_env_cache) >= ENV_CACHE_MAX_ENTRIES:

@@ -21,6 +21,11 @@ from .state import DEFAULT_CONFIG, load_config, load_state, new_state, read_note
 QUIET = False
 
 
+def _cli_prog() -> str:
+    name = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else ""
+    return name if name in ("tandem.py", "duet.py") else "tandem.py"
+
+
 def cmd_init(args, wd: Path, dd: Path):
     (dd / "prompts").mkdir(parents=True, exist_ok=True)
     cfg = dd / "config.json"
@@ -43,7 +48,7 @@ def cmd_run(args, wd: Path, dd: Path):
         st = load_state(dd)
         if args.fresh or st is None:
             if not args.plan:
-                die("请指定方案文件：duet.py run PLAN.md")
+                die(f"请指定方案文件：{_cli_prog()} run PLAN.md")
             plan = resolve_plan(wd, args.plan)
             if not plan.exists():
                 die(f"方案文件不存在：{plan}")
@@ -101,7 +106,7 @@ def cmd_say(args, wd: Path, dd: Path):
 def cmd_status(args, wd: Path, dd: Path):
     st = load_state(dd)
     if not st:
-        out("还没有任务。开始：duet.py run PLAN.md")
+        out(f"还没有任务。开始：{_cli_prog()} run PLAN.md")
         return 0
     stages = st.get("stages") or []
     if len(stages) >= 2:
@@ -149,7 +154,9 @@ def cmd_serve(args, wd: Path, dd: Path):
 def cmd_install_launcher(args, wd: Path, dd: Path):
     port = int(getattr(args, "port", 8765) or 8765)
     py = shlex.quote(sys.executable)
-    duet_script = shlex.quote(str(TOOL_DIR / "duet.py"))
+    is_duet_alias = _cli_prog() == "duet.py"
+    entry_file = "duet.py" if is_duet_alias else "tandem.py"
+    entry_script = shlex.quote(str(TOOL_DIR / entry_file))
     script_body = f"""#!/usr/bin/env bash
 set -euo pipefail
 PORT="${{DUET_PORT:-{port}}}"
@@ -164,7 +171,7 @@ is_up() {{
 }}
 
 if ! is_up; then
-  nohup {py} {duet_script} serve --home --host "$HOST" --port "$PORT" --no-open >> "$LOG_DIR/server.log" 2>&1 </dev/null &
+  nohup {py} {entry_script} serve --home --host "$HOST" --port "$PORT" --no-open >> "$LOG_DIR/server.log" 2>&1 </dev/null &
   for _ in $(seq 1 50); do
     is_up && break
     sleep 0.1
@@ -184,21 +191,22 @@ fi
     if sys.platform == "darwin":
         target_dir = Path(args.dir).expanduser().resolve() if args.dir else (Path.home() / "Applications")
         target_dir.mkdir(parents=True, exist_ok=True)
-        launcher = target_dir / "Duet.command"
+        launcher = target_dir / ("Duet.command" if is_duet_alias else "Tandem.command")
         launcher.write_text(script_body, encoding="utf-8")
         launcher.chmod(0o755)
         out(f"✔ 已生成 macOS 启动器：{launcher}（可直接双击打开）")
         return 0
     bin_dir = Path(args.dir).expanduser().resolve() if args.dir else (Path.home() / ".local" / "bin")
     bin_dir.mkdir(parents=True, exist_ok=True)
-    launcher = bin_dir / "duet-launcher"
+    launcher = bin_dir / ("duet-launcher" if is_duet_alias else "tandem-launcher")
     launcher.write_text(script_body, encoding="utf-8")
     launcher.chmod(0o755)
     desktop_dir = Path.home() / ".local" / "share" / "applications"
     desktop_dir.mkdir(parents=True, exist_ok=True)
-    desktop = desktop_dir / "duet.desktop"
+    desktop = desktop_dir / ("duet.desktop" if is_duet_alias else "tandem.desktop")
+    app_name = "Duet" if is_duet_alias else "双轨同行 (Tandem)"
     desktop.write_text(
-        f"[Desktop Entry]\nType=Application\nName=Duet\nExec={launcher}\nTerminal=false\nCategories=Development;\n",
+        f"[Desktop Entry]\nType=Application\nName={app_name}\nExec={launcher}\nTerminal=false\nCategories=Development;\n",
         encoding="utf-8",
     )
     out(f"✔ 已生成启动器：{launcher} 与 {desktop}")
@@ -207,7 +215,7 @@ fi
 
 def main():
     global QUIET
-    ap = argparse.ArgumentParser(prog="duet.py", description="极简双 agent 协作：实施者 × 验证者")
+    ap = argparse.ArgumentParser(prog=_cli_prog(), description="双轨同行 (Tandem) — 极简双 agent 协作：实施者 × 验证者")
     ap.add_argument("-C", "--workdir", default=".", help="项目目录（默认当前目录）")
     ap.add_argument("-q", "--quiet", action="store_true", help="不显示工具调用与报告预览")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -236,7 +244,7 @@ def main():
     p.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
     p.add_argument("--no-open", action="store_true", help="启动后不自动打开浏览器")
     p.add_argument("--home", action="store_true", help="打开项目列表视图（不绑定单个项目）")
-    p = sub.add_parser("install-launcher", help="生成可双击的桌面启动器（Duet.command / .desktop）")
+    p = sub.add_parser("install-launcher", help="生成可双击的桌面启动器（Tandem.command / .desktop）")
     p.add_argument("--dir", help="启动器保存目录（默认 macOS ~/Applications，Linux ~/.local/bin）")
     p.add_argument("--port", type=int, default=8765, help="默认端口（默认 8765）")
 

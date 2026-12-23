@@ -1,6 +1,10 @@
-# duet — 极简双 agent 协作：实施者 × 验证者
+# 双轨同行 · Tandem — 极简双 Agent 协作：实施者 × 验证者
 
-把「让两个 agent 生成提示词、人工来回复制」这件事交给一个零依赖的 Python 编排器（支持命令行与本地 Web 界面）。
+> **alongside.top** · 两条隔离轨道并行推进，把「让两个 Agent 生成提示词、人工来回复制」交给一个零依赖的 Python 编排器（支持命令行与 Claude 风格本地 Web 控制台）。
+
+| 2D 平面矢量（`assets/tandem-logo.svg`） | 3D 浅色陶瓷图标（`assets/tandem-logo-3d.jpg`） | 3D 深色立体视图（`assets/tandem-logo-3d-dark.jpg`） |
+| :---: | :---: | :---: |
+| <img src="assets/tandem-logo.svg" width="128" alt="Tandem 2D Logo" /> | <img src="assets/tandem-logo-3d.jpg" width="128" alt="Tandem 3D Light Logo" /> | <img src="assets/tandem-logo-3d-dark.jpg" width="128" alt="Tandem 3D Dark Logo" /> |
 
 ```
 第 1 轮   实施者：按方案开发          ∥   验证者：只看方案，独立写验收测试   （并行）
@@ -12,7 +16,7 @@
 
 ## 多阶段方案（阶段门禁）
 
-方案里用二级标题 `## 阶段 1：…`、`## 阶段 2：…`（也可以写 `## Phase N` / `## Stage N`）划分阶段，duet 将**逐阶段推进**：
+方案里用二级标题 `## 阶段 1：…`、`## 阶段 2：…`（也可以写 `## Phase N` / `## Stage N`）划分阶段，双轨同行（Tandem）将**逐阶段推进**：
 
 ```
 阶段 1：并行（实施 ∥ 建测试）→ 验证 ⇄ 修复 … PASS
@@ -31,11 +35,11 @@
 
 ## 设计取舍：为什么轻
 
-| | duet 的做法 |
+| | 双轨同行（Tandem）的做法 |
 |---|---|
 | 侵入性 | **不装任何 hook / MCP / 插件**，不改系统提示。只调用 CLI 的官方无头模式：`claude -p`、`codex exec`、`agy -p`、`opencode run`、`gemini -p` |
 | 缓存命中 | 每个角色是**一条长期原生会话**（`--resume`），每轮只**追加一条**新消息；角色说明 + 方案只在首条消息发一次，之后不变；消息里不放时间戳等易变内容。每轮都会打印 `缓存命中 xx%` 供你核对 |
-| 状态 | 全部是 `.duet/` 下的明文文件，可随时 Ctrl‑C，再次 `run` 从断点继续 |
+| 状态 | 全部是 `.duet/` 下的明文文件（完全向下兼容），可随时 Ctrl‑C，再次 `run` 从断点继续 |
 | 人工介入 | 随时可以用原 CLI 打开同一条会话接管（`status` 会给出 `claude --resume <id>` / `codex resume <id>`） |
 
 ## 快速开始（Web 版，推荐）
@@ -44,42 +48,42 @@
 
 ```bash
 # 1. 安装桌面启动器（只需执行一次）
-python3 /path/to/duet.py install-launcher
+python3 /path/to/tandem.py install-launcher
 
-# 2. 以后直接双击 ~/Applications/Duet.command（macOS）或应用菜单中的 Duet（Linux）
+# 2. 以后直接双击 ~/Applications/Tandem.command（macOS）或应用菜单中的「双轨同行 (Tandem)」（Linux）
 ```
 
-也可以直接用命令行启动 Web 服务或跑命令行版：
+也可以直接用命令行启动 Web 服务或跑命令行版（旧入口 `duet.py` 保持完整兼容）：
 
 ```bash
-python3 /path/to/duet.py serve --home              # 打开多项目 Web 控制台（#/projects）
-python3 /path/to/duet.py -C your-project serve     # 直接打开指定项目的运行台
-python3 /path/to/duet.py run PLAN.md               # 命令行版：实施者=claude，验证者=codex，最多 5 轮
+python3 /path/to/tandem.py serve --home              # 打开多项目 Web 控制台（#/projects）
+python3 /path/to/tandem.py -C your-project serve     # 直接打开指定项目的运行台
+python3 /path/to/tandem.py run PLAN.md               # 命令行版：实施者=claude，验证者=codex，最多 5 轮
 ```
 
 常用命令：
 
 ```bash
-duet.py run PLAN.md --impl codex --verify claude   # 互换角色；可带模型：--impl codex:gpt-5
-duet.py run PLAN.md --rounds 8 --pause             # 每次转交前暂停：回车继续 / 输入文字追加说明 / q 退出
-duet.py run PLAN.md --pause-at-stage               # 仅在阶段切换处暂停（适合多阶段方案）
-duet.py run                                        # 中断、超限、受阻后继续
-duet.py run --rounds 8                             # 达到上限后再给几轮
-duet.py run --note "接口以 docs/api.md 为准"        # 受阻时=给对方的回复；否则附加到下一条待发消息（@file 读文件）
-duet.py say verifier "为什么第 3 条判失败？"         # 直接问某个角色（不推进流程）
-duet.py status                                     # 进度、各角色 token 与缓存命中率、会话 ID
-duet.py run PLAN.md --fresh                        # 归档旧记录，重新开始
-duet.py init                                       # 生成 .duet/config.json 和可编辑的提示词副本
-duet.py install-launcher [--dir ...] [--port 8765] # 生成可双击桌面启动器
-duet.py serve [--home] [--port 8765] [--no-open]   # 启动本地 Web 界面（--port 0 为随机端口）
+tandem.py run PLAN.md --impl codex --verify claude   # 互换角色；可带模型：--impl codex:gpt-5
+tandem.py run PLAN.md --rounds 8 --pause             # 每次转交前暂停：回车继续 / 输入文字追加说明 / q 退出
+tandem.py run PLAN.md --pause-at-stage               # 仅在阶段切换处暂停（适合多阶段方案）
+tandem.py run                                        # 中断、超限、受阻后继续
+tandem.py run --rounds 8                             # 达到上限后再给几轮
+tandem.py run --note "接口以 docs/api.md 为准"        # 受阻时=给对方的回复；否则附加到下一条待发消息（@file 读文件）
+tandem.py say verifier "为什么第 3 条判失败？"         # 直接问某个角色（不推进流程）
+tandem.py status                                     # 进度、各角色 token 与缓存命中率、会话 ID
+tandem.py run PLAN.md --fresh                        # 归档旧记录，重新开始
+tandem.py init                                       # 生成 .duet/config.json 和可编辑的提示词副本
+tandem.py install-launcher [--dir ...] [--port 8765] # 生成可双击桌面启动器
+tandem.py serve [--home] [--port 8765] [--no-open]   # 启动本地 Web 界面（--port 0 为随机端口）
 ```
 
 ## 本地 Web 界面（6 个视图，零外部依赖）
 
 * **项目视图**：多项目注册表（`~/.duet/projects.json`），支持多项目并发运行、一键新建项目（自动 `git init` + 可选 `cron-next` / 多阶段模板）、在受限根目录下浏览并打开已有目录。
-* **方案视图**：只展示 `PLAN*.md` 与 `plans/*.md`，支持新建、粘贴、拖拽导入 `.md`、左右分栏编辑与安全 Markdown 预览、实时阶段大纲与体检提示、运行中自动只读保护。
-* **启动向导与运行台**：3 步启动向导（选方案 → 检测已安装 CLI/模型/权限档位 → 规则与预检/连通性测试），支持三档暂停策略（从不 / 仅阶段切换时 / 每次转交前）；「下一步」横幅集中展示待发消息预览、阶段回顾卡、受阻报告尾部、常驻错误与原始日志、可撤回的排队补充说明；抽屉集成「回复 / 发送 / 改动 diff / 会话追问 / 原始日志」。
-* **历史与设置**：归档任务只读回看、项目配置（含检查命令一键运行，结果不进入 agent 上下文）、提示词编辑与恢复默认、全局设置与一键停止服务。
+* **方案视图**：只展示 `PLAN*.md` 与 `plans/*.md`，支持新建、重命名、删除、粘贴、拖拽导入 `.md`、左右分栏编辑与完整 GFM Markdown 预览、实时阶段大纲与体检提示、未保存提醒与运行中只读保护。
+* **启动向导与运行台**：3 步启动向导（选方案 → 检测已安装 CLI/模型/权限档位 → 规则与预检/连通性测试），支持三档暂停策略（从不 / 仅阶段切换时 / 每次转交前）；「下一步」横幅集中展示待发消息预览、阶段回顾卡、受阻报告尾部、常驻错误与原始日志、可撤回的排队补充说明；抽屉集成「回复 / 发送 / 改动 diff / 会话追问 / 原始日志（结构化与原始文本切换）」。
+* **历史与设置**：归档任务按阶段只读回看（完整 5 标签抽屉）、项目配置（含检查命令一键运行，结果不进入 agent 上下文；含 CLI 自动重试配置）、提示词编辑与恢复默认、全局设置与一键停止服务。
 * **帮助**：内置使用指南，覆盖安装 CLI、配置角色、写方案到运行与回看的完整流程。
 * **安全与零侵入**：默认仅监听 `127.0.0.1`，启用随机 token、Host 与 Origin 校验；改动追踪使用临时 git 索引，不触碰用户分支、暂存区或 stash；运行前的「先提交一次」会保留你已暂存的改动（单独成一个提交）和 git 提交者身份；发给 agent 的消息与命令行版逐字节一致。
 
@@ -100,13 +104,15 @@ ruff format .
 ## 文件
 
 ```
-duet.py               命令行入口（兼容层，`import duet` 仍然有效）
+tandem.py             双轨同行（Tandem）主命令行入口
+duet.py               兼容命令行入口（`import duet` 与既有脚本仍然有效）
 duet_projects.py      项目层的兼容入口（`import duet_projects as dp` 仍然有效）
 duet_core/            实现包：common 常量 / locking 运行锁 / adapters 各 CLI 适配器 / state 配置与状态 /
                       gitops 改动快照 / events 事件总线 / engine 协作流程 / cli 子命令
 duet_core/projects/   项目注册表、环境探测、方案管理、配置与提示词、日志与历史读取
 duet_server.py        多项目本地 HTTP/SSE 服务、Controller、WebInteraction 与检查命令执行
-ui/                   单页 6 视图 Web 界面（index.html + run.js + views.js + help.js，零外部资源）
+ui/                   单页 6 视图 Claude 风格 Web 界面（index.html + run.js + views.js + help.js，零外部资源）
+assets/               双轨同行 · Tandem 品牌 Logo（2D 矢量 SVG / 2D 平面图 / 3D 浅色与深色立体图）
 pyproject.toml        ruff 静态检查与格式化配置
 GUI_PLAN.md           GUI 落地方案
 WEB_UX_PLAN.md        Web 化易用性审视与改进方案

@@ -103,3 +103,29 @@ def write_plan(workdir: Path, name: str, text: str, active_running_plan: Path | 
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(text, encoding="utf-8")
     return {"name": name, **plan_outline(text)}
+
+
+def delete_plan(workdir: Path, name: str, active_running_plan: Path | None = None) -> dict:
+    target = _validate_plan_rel(workdir, name)
+    if active_running_plan and active_running_plan.resolve() == target.resolve():
+        raise StoreError(409, "该方案正被运行中的任务使用，不可删除")
+    if not target.is_file():
+        raise StoreError(404, f"方案文件不存在：{name}")
+    target.unlink()
+    return {"ok": True, "deleted": name}
+
+
+def rename_plan(workdir: Path, old_name: str, new_name: str, active_running_plan: Path | None = None) -> dict:
+    src = _validate_plan_rel(workdir, old_name)
+    dst = _validate_plan_rel(workdir, new_name)
+    if active_running_plan and active_running_plan.resolve() in (src.resolve(), dst.resolve()):
+        raise StoreError(409, "方案正被运行中的任务使用，不可重命名")
+    if not src.is_file():
+        raise StoreError(404, f"方案文件不存在：{old_name}")
+    if src.resolve() == dst.resolve():
+        return {"ok": True, "name": new_name}
+    if dst.exists():
+        raise StoreError(409, f"目标方案已存在：{new_name}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    src.rename(dst)
+    return {"ok": True, "old_name": old_name, "name": new_name}

@@ -213,10 +213,14 @@ class Agent:
             _kill_proc_group(p, pgid=pgid, grace=0.05)
             raise Cancelled()
         self.finish("".join(lines), res)
+        completed = bool(res.pop("_completed", False))
         if killed:
             res["error"] = f"超时（>{self.timeout}s）被终止"
-        elif p.returncode != 0 and not res["text"] and not res["error"]:
-            res["error"] = f"{self.cli} 退出码 {p.returncode}: {''.join(errs)[-600:].strip()}"
+        elif p.returncode != 0 and not res["error"] and not (completed and res["text"]):
+            tail_err = "".join(errs)[-600:].strip()
+            res["error"] = f"{self.cli} 退出码 {p.returncode}" + (
+                f": {tail_err}" if tail_err else "（进程异常退出，输出可能不完整）"
+            )
         res["raw"] = str(raw_path)
         return res
 
@@ -245,6 +249,8 @@ class Claude(Agent):
             res["text"] = ev.get("result") or ""
             if ev.get("is_error"):
                 res["error"] = ev.get("result") or ev.get("subtype") or "claude 报告错误"
+            else:
+                res["_completed"] = True
             u = ev.get("usage") or {}
             i, cr, cc = (u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
             res["usage"] = {"in": i + cr + cc, "cached": cr, "out": u.get("output_tokens") or 0}
@@ -288,6 +294,7 @@ class Codex(Agent):
                 "out": u.get("output_tokens") or 0,
             }
             res["error"] = None
+            res["_completed"] = True
         elif t in ("turn.failed", "error"):
             res["error"] = str(ev.get("error") or ev.get("message") or ev)
 
@@ -320,6 +327,8 @@ class Agy(Agent):
         res["text"] = (ev.get("response") or "").strip()
         if ev.get("status") not in (None, "SUCCESS"):
             res["error"] = f"agy status={ev.get('status')}"
+        elif res["text"]:
+            res["_completed"] = True
         u = ev.get("usage") or {}
         inp, cr = u.get("input_tokens") or 0, u.get("cache_read_tokens") or 0
         res["usage"] = {"in": inp if inp >= cr else inp + cr, "cached": cr, "out": u.get("output_tokens") or 0}
@@ -354,6 +363,7 @@ class OpenCode(Agent):
             inp = state.get("input") or part.get("input") or {}
             on_activity(str(name), extract_detail(inp))
         elif t == "step_finish" or part.get("type") == "step-finish":
+            res["_completed"] = True
             tok = part.get("tokens") or ev.get("tokens") or {}
             if isinstance(tok, dict) and tok:
                 cache = tok.get("cache") if isinstance(tok.get("cache"), dict) else {}
@@ -401,6 +411,8 @@ class Gemini(Agent):
                 res["text"] = str(ev["response"]).strip()
             if ev.get("status") not in (None, "success", "SUCCESS"):
                 res["error"] = str(ev.get("error") or f"gemini status={ev.get('status')}")
+            else:
+                res["_completed"] = True
             st = ev.get("stats") or ev.get("usage") or {}
             if isinstance(st, dict) and st:
                 inp = st.get("input_tokens") or st.get("total_tokens") or 0

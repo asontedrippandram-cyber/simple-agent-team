@@ -27,6 +27,21 @@ STATIC_ASSET_RE = re.compile(r"^[A-Za-z0-9_-]+\.(js|css)$")
 MAX_BODY_BYTES = 4 * 1024 * 1024
 PING_INTERVAL_SEC = 15.0
 CHECK_TIMEOUT_SEC = 600
+CHECK_FLUSH_INTERVAL = 0.1
+CHECK_FLUSH_LINES = 25
+FAVICON_SVG = (
+    b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+    b'<rect width="64" height="64" rx="16" fill="#d97757"/>'
+    b'<path d="M22.5 13.5 H44 L41.8 18.8 H20.2 Z" fill="#f5d2c0" opacity=".92"/>'
+    b'<path d="M18.8 22.4 H32.2 L30.2 27.6 H16.5 Z" fill="#f5d2c0" opacity=".92"/>'
+    b'<path d="M9.5 49.5 L23 37.6 C26.6 34.4 28.2 29.8 30.2 24.4 C32.6 17.6 37 13.5 45.2 13.5 '
+    b'L43 18.8 C38.6 18.8 36 21.4 34 26.8 C31.7 33 29.8 38.2 25.4 42 L13.2 53 Z" fill="#faf9f5"/>'
+    b'<path d="M17.5 53 L28.4 43.3 C32.4 39.7 34.2 35 36.2 29.6 C38 24.6 40.6 22.4 46.5 22.4 '
+    b'H50.8 L48.6 27.6 H46.5 C43.3 27.6 41.8 28.9 40.3 32.9 C38 39 36 43.8 31.4 47.9 L25.6 53 Z" '
+    b'fill="#f5d2c0" opacity=".95"/>'
+    b'<circle cx="51.2" cy="16.1" r="3.1" fill="#faf9f5"/>'
+    b"</svg>"
+)
 
 
 def _q1(qs: dict, key: str, default: str = "") -> str:
@@ -142,6 +157,62 @@ def _append_note(st: dict, text: str) -> bool:
     return False
 
 
+def _extract_run_config(cfg: dict) -> dict:
+    """提取任务级角色配置（cli/model/args）写入 state.json，不含密钥 env。"""
+    return {
+        r: {
+            "cli": cfg[r]["cli"],
+            "model": cfg[r].get("model") or "",
+            "args": list(cfg[r]["args"]) if isinstance(cfg[r].get("args"), list) else None,
+        }
+        for r in duet.ROLES
+    }
+
+
+def _apply_run_config(cfg: dict, st: dict | None) -> dict:
+    """将任务启动时保存的 run_config 叠回当前磁盘配置，保留磁盘中的 env 与 bin。"""
+    rc = st.get("run_config") if isinstance(st, dict) else None
+    if not isinstance(rc, dict):
+        return cfg
+    for r in duet.ROLES:
+        spec = rc.get(r)
+        if not isinstance(spec, dict):
+            continue
+        cli = spec.get("cli")
+        if cli in duet.ADAPTERS:
+            if cli != cfg[r]["cli"]:
+                cfg[r]["cli"] = cli
+                cfg[r].pop("bin", None)
+            if "model" in spec:
+                cfg[r]["model"] = str(spec["model"] or "")
+            if "args" in spec:
+                a = spec["args"]
+                cfg[r]["args"] = list(a) if isinstance(a, list) else None
+    return cfg
+
+
+def _apply_wizard_role_overrides(cfg: dict, body: dict) -> None:
+    """将启动向导 / 预检提交的显式 CLI、模型、权限档位与自定义参数叠加到 cfg。"""
+    for r, ck, mk, pk, ak in (
+        ("implementer", "impl", "impl_model", "impl_preset", "impl_args"),
+        ("verifier", "verify", "verify_model", "verify_preset", "verify_args"),
+    ):
+        if body.get(ck):
+            cli, sep, model = str(body[ck]).partition(":")
+            if cli in duet.ADAPTERS:
+                if cli != cfg[r]["cli"]:
+                    cfg[r] = {"cli": cli, "model": model, "args": None}
+                elif sep:
+                    cfg[r]["model"] = model
+        if mk in body:
+            cfg[r]["model"] = str(body[mk] or "").strip()
+        preset = body.get(pk)
+        if preset in ("standard", "full"):
+            cfg[r]["args"] = dp.PERMISSION_PRESETS[cfg[r]["cli"]][preset]
+        elif preset == "custom" and isinstance(body.get(ak), list):
+            cfg[r]["args"] = [str(x) for x in body[ak]]
+
+
 class Controller:
     """管理单个项目目录的引擎线程、检查命令、状态查询与控制指令。"""
 
@@ -153,7 +224,7 @@ class Controller:
         self.hub = SSEHub()
         self.bus.subscribe(self.hub.broadcast)
         self._lock = threading.RLock()
-        self._thread = self._team = self._interaction = self._mode = self._last_cfg = None
+        self._thread = self._team = self._interaction = self._mode = None
         self._check_thread: threading.Thread | None = None
         self._check_proc: subprocess.Popen | None = None
         self._check_name: str | None = None
@@ -164,17 +235,21 @@ class Controller:
 
     def active_running_plan(self) -> Path | None:
         with self._lock:
-            if self.is_running() and self._team and self._team.st.get("plan"):
-                return Path(self._team.st["plan"]).resolve()
+            if self.is_running() and self._team:
+                st = self._team.snapshot_state()
+                if st.get("plan"):
+                    return Path(st["plan"]).resolve()
         return None
 
-    def _load_cfg(self, args=None, check_bins: bool = False) -> dict:
+    def _load_cfg(self, args=None, check_bins: bool = False, st: dict | None = None) -> dict:
         try:
-            cfg = self._last_cfg if (args is None and self._last_cfg is not None) else duet.load_config(self.dd, args)
+            cfg = duet.load_config(self.dd, args)
         except duet.DuetError as e:
             if check_bins:
                 raise ApiError(400, str(e)) from e
             return json.loads(json.dumps(duet.DEFAULT_CONFIG))
+        if args is None and st is not None:
+            _apply_run_config(cfg, st)
         if check_bins:
             for r in duet.ROLES:
                 b = cfg[r].get("bin") or cfg[r]["cli"]
@@ -201,8 +276,7 @@ class Controller:
             running = self.is_running()
             team = self._team if running else None
             if team is not None:
-                with duet._lock:
-                    st = json.loads(json.dumps(team.st))
+                st = team.snapshot_state()
                 return st, True, team.pause_mode, team.pending_notes()
             st = duet.load_state(self.dd)
             pm = (st.get("pause_mode") or ("every" if st.get("pause_each") else "never")) if st else "never"
@@ -211,7 +285,7 @@ class Controller:
     def get_state(self) -> dict:
         self.bus.sync()
         st, running, pause_mode, queued_notes = self._snapshot_state()
-        cfg = self._load_cfg()
+        cfg = self._load_cfg(st=st)
         lock_raw = duet.read_lock(self.dd)
         lock = {"pid": lock_raw["pid"], "mode": lock_raw["mode"]} if lock_raw else None
         rdir = self.dd / "rounds"
@@ -306,7 +380,7 @@ class Controller:
             if team is not None:
                 msgs = team.build_bootstrap_msgs()
             else:
-                cfg = self._load_cfg()
+                cfg = self._load_cfg(st=st)
                 try:
                     t = duet.Team(self.wd, cfg, json.loads(json.dumps(st)), bus=self.bus)
                     msgs = t.build_bootstrap_msgs()
@@ -331,12 +405,14 @@ class Controller:
                 fn()
             except Exception as e:  # noqa: BLE001
                 if mode == "loop":
-                    team.st["status"], team.st["waiting"] = "error", None
-                    team.st["last_error"] = {"role": "implementer", "label": "", "message": str(e)}
-                    team.save()
+                    with team._lock:
+                        team.st["status"], team.st["waiting"] = "error", None
+                        team.st["last_error"] = {"role": "implementer", "label": "", "message": str(e)}
+                        team.save()
+                        r_now, u_now = team.st["round"], json.loads(json.dumps(team.st["usage"]))
                 self.bus.emit("error", message=str(e))
                 if mode == "loop":
-                    self.bus.emit("run_finished", status="error", round=team.st["round"], usage=team.st["usage"])
+                    self.bus.emit("run_finished", status="error", round=r_now, usage=u_now)
             finally:
                 rl.release()
                 with self._lock:
@@ -348,14 +424,14 @@ class Controller:
     def _launch_loop(self, rl: duet.RunLock, cfg: dict, st: dict, max_rounds: int, pause_mode: str) -> None:
         ia = WebInteraction()
         team = duet.Team(self.wd, cfg, st, pause_mode=pause_mode, bus=self.bus, interaction=ia)
-        if st["status"] in ("max_rounds", "stopped", "error", "waiting"):
-            st["status"] = (
-                "blocked" if st.get("pending") is None and st.get("blocked_role") and st["phase"] != "bootstrap" else "running"
-            )
-            st["waiting"] = None
-        st["max_rounds"], st["pause_mode"], st["pause_each"] = max_rounds, pause_mode, (pause_mode == "every")
-        team.save()
-        self._last_cfg = cfg
+        with team._lock:
+            if st["status"] in ("max_rounds", "stopped", "error", "waiting"):
+                still_blocked = st.get("pending") is None and st.get("blocked_role") and st["phase"] != "bootstrap"
+                st["status"] = "blocked" if still_blocked else "running"
+                st["waiting"] = None
+            st["max_rounds"], st["pause_mode"], st["pause_each"] = max_rounds, pause_mode, (pause_mode == "every")
+            st["run_config"] = _extract_run_config(cfg)
+            team.save()
         for r in duet.ROLES:
             if cfg[r].get("model"):
                 dp.record_recent_model(cfg[r]["cli"], cfg[r]["model"])
@@ -372,18 +448,7 @@ class Controller:
 
             def action(rl):
                 cfg = self._load_cfg(args, check_bins=False)
-                # Explicit model & permission presets from start wizard
-                for r, mk, pk, ak in (
-                    ("implementer", "impl_model", "impl_preset", "impl_args"),
-                    ("verifier", "verify_model", "verify_preset", "verify_args"),
-                ):
-                    if mk in body:
-                        cfg[r]["model"] = str(body[mk] or "").strip()
-                    preset = body.get(pk)
-                    if preset in ("standard", "full"):
-                        cfg[r]["args"] = dp.PERMISSION_PRESETS[cfg[r]["cli"]][preset]
-                    elif preset == "custom" and isinstance(body.get(ak), list):
-                        cfg[r]["args"] = [str(x) for x in body[ak]]
+                _apply_wizard_role_overrides(cfg, body)
                 for r in duet.ROLES:
                     b = cfg[r].get("bin") or cfg[r]["cli"]
                     if not shutil.which(b):
@@ -409,13 +474,16 @@ class Controller:
         with self._lock:
             note, rounds = str(body.get("note") or "").strip(), _parse_rounds(body.get("rounds"))
             if self.is_running():
-                if self._mode == "loop" and self._team and self._interaction and self._team.st.get("status") == "waiting":
-                    if rounds is not None:
-                        self._team.max_rounds = self._team.st["max_rounds"] = rounds
-                        self._team.save()
-                    if not self._interaction.resume_gate(note):
-                        raise ApiError(409, "正在恢复运行中")
-                    return
+                if self._mode == "loop" and self._team and self._interaction:
+                    cur_st = self._team.snapshot_state()
+                    if cur_st.get("status") == "waiting":
+                        if rounds is not None:
+                            with self._team._lock:
+                                self._team.max_rounds = self._team.st["max_rounds"] = rounds
+                                self._team.save()
+                        if not self._interaction.resume_gate(note):
+                            raise ApiError(409, "正在恢复运行中")
+                        return
                 raise ApiError(409, "当前状态不能继续")
             st = duet.load_state(self.dd)
             if not st:
@@ -427,7 +495,7 @@ class Controller:
                 raise ApiError(409, f"当前状态（{status}）不能继续")
 
             def action(rl):
-                cfg = self._load_cfg(check_bins=True)
+                cfg = self._load_cfg(check_bins=True, st=st)
                 if note:
                     _append_note(st, note)
                 pm = st.get("pause_mode") or ("every" if st.get("pause_each") else "never")
@@ -437,7 +505,9 @@ class Controller:
 
     def pause_run(self) -> None:
         with self._lock:
-            if not self.is_running() or self._mode != "loop" or not self._team or self._team.st.get("status") != "running":
+            if not self.is_running() or self._mode != "loop" or not self._team:
+                raise ApiError(409, "当前未在运行")
+            if self._team.snapshot_state().get("status") != "running":
                 raise ApiError(409, "当前未在运行")
             self._team.request_pause()
 
@@ -454,19 +524,19 @@ class Controller:
             raise ApiError(400, "内容不能为空")
         with self._lock:
             if self.is_running() and self._team and self._mode == "loop":
-                status = self._team.st.get("status")
+                status = self._team.snapshot_state().get("status")
                 if status == "waiting":
-                    if not _append_note(self._team.st, text):
-                        raise ApiError(409, "没有待发消息")
-                    self._team.save()
+                    with self._team._lock:
+                        if not _append_note(self._team.st, text):
+                            raise ApiError(409, "没有待发消息")
+                        self._team.save()
                     return
                 if status == "running":
                     self._team.add_note(text)
                     return
                 raise ApiError(409, "当前状态无法附加消息")
             st = duet.load_state(self.dd)
-            if st and st.get("pending"):
-                st["pending"]["msg"] += f"\n【人类补充】\n{text}\n"
+            if st and _append_note(st, text):
                 duet.save_state(self.dd, st)
                 return
             raise ApiError(409, "没有待发消息")
@@ -484,7 +554,12 @@ class Controller:
             raise ApiError(400, "回复内容不能为空")
         with self._lock:
             if self.is_running():
-                if self._mode == "loop" and self._team and self._interaction and self._team.st.get("status") == "blocked":
+                if (
+                    self._mode == "loop"
+                    and self._team
+                    and self._interaction
+                    and self._team.snapshot_state().get("status") == "blocked"
+                ):
                     if not self._interaction.resume_blocked(text):
                         raise ApiError(409, "正在处理回复中")
                     return
@@ -494,12 +569,11 @@ class Controller:
                 raise ApiError(409, "当前不在受阻状态")
 
             def action(rl):
-                cfg = self._load_cfg(check_bins=True)
+                cfg = self._load_cfg(check_bins=True, st=st)
                 pm = st.get("pause_mode") or ("every" if st.get("pause_each") else "never")
                 ia = WebInteraction()
                 team = duet.Team(self.wd, cfg, st, pause_mode=pm, bus=self.bus, interaction=ia)
                 team.set_pending(st["blocked_role"], f"【人类回复】\n{text}\n", st["round"], kind="human")
-                self._last_cfg = cfg
                 self._spawn("loop", team, ia, rl, lambda: team.loop(int(st.get("max_rounds") or cfg["max_rounds"])))
 
             self._with_lock(action)
@@ -519,7 +593,7 @@ class Controller:
                 raise ApiError(400, f"{duet.CN[role]} 还没有会话")
 
             def action(rl):
-                team = duet.Team(self.wd, self._load_cfg(check_bins=True), st, bus=self.bus)
+                team = duet.Team(self.wd, self._load_cfg(check_bins=True, st=st), st, bus=self.bus)
 
                 def run_say():
                     try:
@@ -543,17 +617,28 @@ class Controller:
             duet.archive(self.dd, quiet=True)
             self.bus.reset()
             self.hub.broadcast(("_reset",))
-            self._last_cfg = None
 
     def update_config(self, body: dict) -> dict:
         new_cfg = dp.write_config(self.wd, body)
+        roles_edited = [r for r in duet.ROLES if r in body]
         with self._lock:
-            self._last_cfg = None
             if self._team is not None:
                 self._team.cfg["turn_timeout_sec"] = new_cfg["turn_timeout_sec"]
                 self._team.cfg["inline_limit"] = new_cfg["inline_limit"]
+                self._team.cfg["cli_retries"] = new_cfg["cli_retries"]
+                self._team.cfg["retry_delay_sec"] = new_cfg["retry_delay_sec"]
                 for ag in self._team.agents.values():
                     ag.timeout = int(new_cfg["turn_timeout_sec"])
+            elif roles_edited:
+                # 仅在用户主动修改角色设置时清除旧任务的 run_config，使其在重试/续跑时生效；
+                # 仅修改 checks 或超时等其他配置时，保留向导启动时的模型与权限覆写
+                st = duet.load_state(self.dd)
+                if st and isinstance(st.get("run_config"), dict):
+                    for r in roles_edited:
+                        st["run_config"].pop(r, None)
+                    if not st["run_config"]:
+                        st.pop("run_config", None)
+                    duet.save_state(self.dd, st)
         return new_cfg
 
     def run_check(self, name: str, body: dict) -> None:
@@ -576,7 +661,17 @@ class Controller:
                 t0 = time.time()
                 self.bus.emit("check_started", name=name, command=item["command"])
                 out_lines: list[str] = []
+                batch: list[str] = []
+                last_flush = time.time()
                 rc = -1
+
+                def flush_batch() -> None:
+                    nonlocal last_flush
+                    if batch:
+                        self.bus.emit("check_output", name=name, line="\n".join(batch))
+                        batch.clear()
+                        last_flush = time.time()
+
                 try:
                     p = subprocess.Popen(
                         item["command"],
@@ -599,7 +694,10 @@ class Controller:
                         for ln in p.stdout:
                             s = ln.rstrip("\r\n")
                             out_lines.append(s)
-                            self.bus.emit("check_output", name=name, line=s[:400])
+                            batch.append(s[:400])
+                            if len(batch) >= CHECK_FLUSH_LINES or (time.time() - last_flush) >= CHECK_FLUSH_INTERVAL:
+                                flush_batch()
+                        flush_batch()
                         rc = p.wait()
                     finally:
                         timer.cancel()
@@ -610,6 +708,8 @@ class Controller:
                                 pass
                 except Exception as e:  # noqa: BLE001
                     out_lines.append(str(e))
+                    batch.append(str(e)[:400])
+                    flush_batch()
                 finally:
                     with self._lock:
                         self._check_proc = None
@@ -742,6 +842,21 @@ class ProjectManager:
         with self._lock:
             return [pid for pid, ctl in self._controllers.items() if ctl.is_running()]
 
+    def remove(self, pid: str) -> None:
+        with self._lock:
+            ctl = self._controllers.get(pid)
+            if ctl is not None and ctl.is_running():
+                raise ApiError(409, "项目正在运行中，请先停止再移除")
+            removed_reg = dp.unregister_project(pid)
+            removed_extra = self._extra_paths.pop(pid, None) is not None
+            if not removed_reg and not removed_extra and ctl is None:
+                raise ApiError(404, f"项目不存在：{pid}")
+            if ctl is not None:
+                ctl.hub.broadcast(None)
+                self._controllers.pop(pid, None)
+            if self.default_pid == pid:
+                self.default_pid = None
+
     def shutdown_all(self) -> None:
         with self._lock:
             ctls = list(self._controllers.values())
@@ -859,6 +974,9 @@ class DuetHandler(BaseHTTPRequestHandler):
             txt = txt.replace("__DEFAULT_PID__", self.server.manager.default_pid or "")
             self._send(200, "text/html; charset=utf-8", txt.encode("utf-8"))
             return
+        if path == "/favicon.ico":
+            self._send(200, "image/svg+xml", FAVICON_SVG)
+            return
         if path.startswith("/ui/"):
             fname = path[4:]
             if not STATIC_ASSET_RE.match(fname):
@@ -945,7 +1063,10 @@ class DuetHandler(BaseHTTPRequestHandler):
             self._json(200, dp.read_changes(ctl.wd, st, _q1(qs, "label", "all")))
         elif sub == "/diff":
             st, _, _, _ = ctl._snapshot_state()
-            self._json(200, dp.read_diff(ctl.wd, st, _q1(qs, "label", "all"), _q1(qs, "path")))
+            self._json(
+                200,
+                dp.read_diff(ctl.wd, st, _q1(qs, "label", "all"), _q1(qs, "path"), after_tree=_q1(qs, "after") or None),
+            )
         elif sub == "/history":
             self._json(200, {"items": dp.list_history(ctl.dd)})
         elif sub == "/prompts":
@@ -953,15 +1074,27 @@ class DuetHandler(BaseHTTPRequestHandler):
         elif sub.startswith("/prompts/"):
             self._json(200, dp.read_prompt(ctl.wd, unquote(sub[len("/prompts/") :])))
         else:
-            m = re.match(r"^/history/([^/]+)/(state|events|file)$", sub)
+            m = re.match(r"^/history/([^/]+)/(state|events|file|session|log|changes|diff)$", sub)
             if m:
                 hid, what = m.group(1), m.group(2)
                 if what == "state":
                     self._json(200, dp.read_history_state(ctl.dd, hid))
                 elif what == "events":
                     self._json(200, {"events": dp.read_history_events(ctl.dd, hid)})
-                else:
+                elif what == "file":
                     self._json(200, dp.read_history_file(ctl.dd, hid, _q1(qs, "name")))
+                elif what == "session":
+                    self._json(200, dp.read_history_session(ctl.dd, hid, _q1(qs, "role", "implementer")))
+                elif what == "log":
+                    try:
+                        lines = int(_q1(qs, "lines", "400"))
+                    except ValueError:
+                        raise ApiError(400, "lines 必须为整数") from None
+                    self._json(200, dp.read_history_log(ctl.dd, hid, _q1(qs, "role", "implementer"), lines=lines))
+                elif what == "changes":
+                    self._json(200, dp.read_history_changes(ctl.wd, ctl.dd, hid, _q1(qs, "label", "all")))
+                else:
+                    self._json(200, dp.read_history_diff(ctl.wd, ctl.dd, hid, _q1(qs, "label", "all"), _q1(qs, "path")))
                 return
             self._json(404, {"error": "未知接口"})
 
@@ -1006,18 +1139,18 @@ class DuetHandler(BaseHTTPRequestHandler):
         if sub == "/plan/outline":
             self._json(200, dp.plan_outline(str(body.get("text") or "")))
             return
+        if sub == "/plan/rename":
+            res = dp.rename_plan(
+                ctl.wd,
+                str(body.get("old_name") or ""),
+                str(body.get("new_name") or ""),
+                ctl.active_running_plan(),
+            )
+            self._json(200, res)
+            return
         if sub == "/preflight":
-            cfg = dp.read_config(ctl.wd)
-            for r, k, mk in (("implementer", "impl", "impl_model"), ("verifier", "verify", "verify_model")):
-                if body.get(k):
-                    cli, sep, model = str(body[k]).partition(":")
-                    if cli in duet.ADAPTERS:
-                        if cli != cfg[r]["cli"]:
-                            cfg[r] = {"cli": cli, "model": model, "args": None}
-                        elif sep:
-                            cfg[r]["model"] = model
-                if mk in body:
-                    cfg[r]["model"] = str(body[mk] or "").strip()
+            cfg = ctl._load_cfg(check_bins=False)
+            _apply_wizard_role_overrides(cfg, body)
             self._json(200, dp.run_preflight(ctl.wd, cfg, ping=bool(body.get("ping", False))))
             return
         if sub == "/git-init":
@@ -1087,15 +1220,26 @@ class DuetHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         if not self._check_host():
             return
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
+        qs = parse_qs(parsed.query, keep_blank_values=True)
         if not path.startswith("/api/"):
             self._json(404, {"error": "未知接口"})
             return
         if not self._check_token() or not self._check_origin():
             return
         try:
+            m_proj = re.match(r"^/api/projects/([A-Za-z0-9_-]+)$", path)
+            if m_proj:
+                self.server.manager.remove(m_proj.group(1))
+                self._json(200, {"ok": True})
+                return
             pid, sub = self._split_project_route(path)
             ctl = self.server.manager.get(pid)
+            if sub == "/plan":
+                name = _q1(qs, "name")
+                self._json(200, dp.delete_plan(ctl.wd, name, ctl.active_running_plan()))
+                return
             m = re.match(r"^/notes/(\d+)$", sub)
             if m:
                 ctl.remove_note(int(m.group(1)))
@@ -1176,7 +1320,7 @@ def serve(workdir: Path | None = None, host: str = "127.0.0.1", port: int = 8765
     server = create_server(workdir, host=host, port=port, persist_default=(workdir is not None))
     base_url = f"http://{'127.0.0.1' if host in ('0.0.0.0', '') else host}:{server.actual_port}/"
     open_url = base_url + ("#/projects" if workdir is None else "")
-    duet.out(f"duet GUI: {base_url}")
+    duet.out(f"双轨同行 · Tandem Web: {base_url}")
     if open_browser:
         threading.Thread(target=lambda: webbrowser.open(open_url), daemon=True).start()
     if threading.current_thread() is threading.main_thread():

@@ -27,7 +27,11 @@ PROMPT_NAMES = (
 # 环境变量：变量名含这些字样，或值形似密钥时，接口只返回占位符而不是明文
 SECRET_KEY_RE = re.compile(r"KEY|TOKEN|SECRET|PASSW|PWD|CREDENTIAL|AUTH|PRIVATE|SIGNING|CERT", re.I)
 
-SECRET_VALUE_RE = re.compile(r"^(?:sk-|ghp_|gho_|github_pat_|xox[baprs]-|AKIA|AIza)[\w\-]*|^[A-Za-z0-9_\-./+=]{40,}$")
+SECRET_PREFIX_RE = re.compile(r"^(?:sk-|ghp_|gho_|github_pat_|xox[baprs]-|AKIA|AIza|eyJ[A-Za-z0-9_-]+\.)[\w.\-]*")
+
+SECRET_VALUE_RE = re.compile(r"^(?:sk-|ghp_|gho_|github_pat_|xox[baprs]-|AKIA|AIza)[\w\-]*|^[A-Za-z0-9_\-+=]{40,}$")
+
+_PATH_LIKE_RE = re.compile(r"^(?:/|~[/\\]|\.{1,2}[/\\]|[A-Za-z]:[/\\]|https?://)")
 
 ENV_MASK = "__DUET_SECRET__"
 
@@ -35,7 +39,16 @@ ENV_MASKS = (ENV_MASK, "••••••••")
 
 
 def is_secret_env(key: str, value) -> bool:
-    return bool(SECRET_KEY_RE.search(str(key)) or SECRET_VALUE_RE.search(str(value or "").strip()))
+    if SECRET_KEY_RE.search(str(key)):
+        return True
+    val = str(value or "").strip()
+    if not val:
+        return False
+    if SECRET_PREFIX_RE.search(val):
+        return True
+    if _PATH_LIKE_RE.search(val) or val.count("/") >= 2 or val.count("\\") >= 2:
+        return False
+    return bool(SECRET_VALUE_RE.search(val))
 
 
 def mask_env(env) -> dict:

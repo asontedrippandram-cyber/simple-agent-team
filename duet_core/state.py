@@ -3,11 +3,27 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import threading
 from pathlib import Path
 
 from .adapters import ADAPTERS
-from .common import CN, ROLES, TOOL_DIR, _lock, die
+from .common import CN, ROLES, TOOL_DIR, die
+
+_state_locks_guard = threading.Lock()
+_state_locks: dict[str, threading.RLock] = {}
+
+
+def _dir_lock(dd: Path) -> threading.RLock:
+    key = str(dd.resolve())
+    with _state_locks_guard:
+        lk = _state_locks.get(key)
+        if lk is None:
+            lk = threading.RLock()
+            _state_locks[key] = lk
+        return lk
+
 
 DEFAULT_CONFIG = {
     "implementer": {"cli": "claude", "model": "", "args": None},
@@ -45,14 +61,28 @@ def last_match(rx, text):
 _LINE_PREFIX = r"^\s*[`*_>#\-\s]*"
 
 
+def _strip_fenced_code(text: str) -> str:
+    """移除围栏代码块（```...```）内容，避免代码样例或日志引用里的关键字被误判为结论行。"""
+    out_lines: list[str] = []
+    in_fence = False
+    for ln in (text or "").splitlines():
+        if ln.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            out_lines.append(ln)
+    return "\n".join(out_lines)
+
+
 def final_marker(rx, text):
     """取报告真正的结论行，而不是全文最后一次出现的标记。
 
-    查找顺序：最后一个非空行（标记在行首）→ 自下而上第一个行首标记 → 最后一个非空行中的任意位置
-    → 全文最后一次出现。这样，结尾的展望性文字（如"相信下一轮会得到 VERDICT: PASS"）不会盖过
-    上方真正的 `VERDICT: FAIL`。
+    查找顺序：先忽略围栏代码块，再按最后一个非空行（标记在行首）→ 自下而上第一个行首标记
+    → 最后一个非空行中的任意位置 → 非代码块全文最后一次出现。这样，结尾的展望性文字或
+    代码块中的示例都不会盖过真正的结论行。
     """
-    lines = [ln for ln in (text or "").splitlines() if ln.strip()]
+    cleaned = _strip_fenced_code(text or "")
+    lines = [ln for ln in cleaned.splitlines() if ln.strip()]
     if not lines:
         return None
     start_rx = re.compile(_LINE_PREFIX + rx.pattern, rx.flags)
@@ -63,7 +93,27 @@ def final_marker(rx, text):
     found = rx.findall(lines[-1])
     if found:
         return found[-1].upper()
-    return last_match(rx, text)
+    return last_match(rx, cleaned)
+
+
+def _global_default_clis() -> dict[str, str]:
+    """从全局 ~/.duet/settings.json（或 DUET_HOME）读取用户配置的默认实施者/验证者 CLI。"""
+    base = os.environ.get("DUET_HOME")
+    sf = (Path(base).expanduser() if base else (Path.home() / ".duet")) / "settings.json"
+    if not sf.is_file():
+        return {}
+    try:
+        data = json.loads(sf.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, str] = {}
+    for role, key in (("implementer", "default_impl"), ("verifier", "default_verify")):
+        val = data.get(key)
+        if isinstance(val, str) and val in ADAPTERS:
+            out[role] = val
+    return out
 
 
 # ───────────────────────────── 配置与状态 ─────────────────────────────
@@ -71,6 +121,8 @@ def final_marker(rx, text):
 
 def load_config(duet_dir: Path, args=None):
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    for role, cli in _global_default_clis().items():
+        cfg[role]["cli"] = cli
     f = duet_dir / "config.json"
     if f.exists():
         user = json.loads(f.read_text(encoding="utf-8"))
@@ -174,9 +226,9 @@ def load_state(dd: Path):
 
 
 def save_state(dd: Path, st: dict):
-    with _lock:
+    with _dir_lock(dd):
         dd.mkdir(parents=True, exist_ok=True)
-        tmp = dd / "state.json.tmp"
+        tmp = dd / f"state.json.{threading.get_ident()}.tmp"
         tmp.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(dd / "state.json")
         p = st.get("pending")
