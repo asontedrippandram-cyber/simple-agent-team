@@ -9,7 +9,8 @@ from pathlib import Path
 from ..common import ALIAS, ROLES, DuetError
 from ..events import read_events
 from ..gitops import git_diff_trees, git_file_diff, git_snapshot_tree
-from ..state import load_state
+from ..locking import read_lock
+from ..state import FenceTracker, load_state
 from .store import HIST_ID_RE, ROUND_FILE_RE, StoreError, is_git_repo
 
 MAX_RAW_LOG_READ_BYTES = 2 * 1024 * 1024
@@ -163,10 +164,40 @@ def read_blocked_tail(dd: Path, role: str | None, max_lines: int = 20) -> str:
     return "\n".join(lines[-max_lines:])
 
 
+_HANDOFF_HEADING_RE = re.compile(r"^\s{0,3}#{0,4}[^\n]*健康交接[^\n]*$")
+
+
 def _strip_blocked_noise(text: str) -> str:
-    cleaned = _HANDOFF_FENCE_RE.sub("", text)
-    cleaned = _HANDOFF_BLOCK_ONLY_RE.sub("", cleaned)
-    out_lines = [ln for ln in cleaned.splitlines() if not _MARKER_LINE_RE.match(ln)]
+    """按独立代码块粒度剥离 [WORKSPACE-HEALTH-HANDOFF] 交接块，绝不跨围栏吞噬正文，并保留代码块内部行。"""
+    lines = (text or "").splitlines()
+    out_lines: list[str] = []
+    fence = FenceTracker()
+    fence_buf: list[str] = []
+    for ln in lines:
+        was_active = fence.active
+        is_delim = fence.feed(ln)
+        if not was_active and fence.active:
+            fence_buf = [ln]
+            continue
+        if was_active:
+            fence_buf.append(ln)
+            if is_delim and not fence.active:
+                block_txt = "\n".join(fence_buf)
+                if "[WORKSPACE-HEALTH-HANDOFF]" in block_txt:
+                    while out_lines and not out_lines[-1].strip():
+                        out_lines.pop()
+                    if out_lines and _HANDOFF_HEADING_RE.match(out_lines[-1]):
+                        out_lines.pop()
+                else:
+                    out_lines.extend(fence_buf)
+                fence_buf = []
+            continue
+        if not _MARKER_LINE_RE.match(ln):
+            out_lines.append(ln)
+    if fence_buf:
+        block_txt = "\n".join(fence_buf)
+        if "[WORKSPACE-HEALTH-HANDOFF]" not in block_txt:
+            out_lines.extend(fence_buf)
     while out_lines and not out_lines[-1].strip():
         out_lines.pop()
     return "\n".join(out_lines)
@@ -186,16 +217,23 @@ def _extract_quick_replies(text: str) -> list[str]:
 
 
 def _extract_decision_blocks(cleaned: str) -> str:
-    """从传统验证/实施报告中定位含人类决策/授权关键词的条目块，避免截取末尾无关日志。"""
+    """从传统验证/实施报告中定位含人类决策/授权关键词的条目块，跳过代码块围栏避免被 # 注释截断。"""
     lines = cleaned.splitlines()
-    # 1. 优先提取显式「### 需要人类决策」章节
+    # 1. 优先提取显式「### 需要人类决策」章节（跟踪代码块围栏）
+    scan_fence = FenceTracker()
     for i, ln in enumerate(lines):
+        if scan_fence.feed(ln) or scan_fence.active:
+            continue
         if _BLOCKED_SECTION_RE.match(ln):
             sec: list[str] = []
+            sec_fence = FenceTracker()
             for j in range(i + 1, len(lines)):
-                if _MD_HEADING_RE.match(lines[j]):
+                cur = lines[j]
+                was_f = sec_fence.active
+                is_d = sec_fence.feed(cur)
+                if not was_f and not sec_fence.active and not is_d and _MD_HEADING_RE.match(cur):
                     break
-                sec.append(lines[j])
+                sec.append(cur)
             body = "\n".join(sec).strip()
             if body:
                 return body
@@ -204,15 +242,26 @@ def _extract_decision_blocks(cleaned: str) -> str:
     bullet_re = re.compile(r"^(\s*)(?:[-*+]|\d+\.)\s+")
     container_re = re.compile(r"^\s*[-*+]\s*(?:问题清单|对实施者回应的评估)")
     candidates: list[tuple[int, int, str]] = []
+    outer_fence = FenceTracker()
     i = 0
     while i < len(lines):
+        if outer_fence.feed(lines[i]) or outer_fence.active:
+            i += 1
+            continue
         m = bullet_re.match(lines[i])
         if m and _DECISION_CUE_RE.search(lines[i]) and not container_re.match(lines[i]):
             base_indent = len(m.group(1).replace("\t", "  "))
             blk = [lines[i].lstrip()]
+            blk_fence = FenceTracker()
             j = i + 1
             while j < len(lines):
                 nxt = lines[j]
+                was_f = blk_fence.active
+                is_d = blk_fence.feed(nxt)
+                if was_f or blk_fence.active or is_d:
+                    blk.append(nxt)
+                    j += 1
+                    continue
                 if not nxt.strip():
                     blk.append("")
                     j += 1
@@ -325,10 +374,41 @@ def _archive_dir(dd: Path, hid: str) -> Path:
 
 
 def list_history(dd: Path) -> list[dict]:
+    items: list[dict] = []
+    # Stage 3-C + R2-14: include finished/stopped/error/max_rounds current task (normalizing unlocked running/waiting -> stopped)
+    try:
+        cur_st = load_state(dd)
+    except (DuetError, OSError, ValueError):
+        cur_st = None
+    lock = read_lock(dd)
+    if cur_st and lock is None:
+        eff_status = cur_st.get("status")
+        if eff_status in ("running", "waiting"):
+            eff_status = "stopped"
+        if eff_status in ("done", "stopped", "error", "max_rounds"):
+            cur_evs = read_events(dd)
+            state_file = dd / "state.json"
+            fallback_ts = state_file.stat().st_mtime if state_file.is_file() else 0.0
+            items.append(
+                {
+                    "id": "current",
+                    "current": True,
+                    "plan": cur_st.get("plan"),
+                    "status": eff_status,
+                    "stage": int(cur_st.get("stage") or 1),
+                    "stages": list(cur_st.get("stages") or []),
+                    "stage_log": list(cur_st.get("stage_log") or []),
+                    "round": int(cur_st.get("round") or 0),
+                    "agents": dict(cur_st.get("agents") or {}),
+                    "models": dict(cur_st.get("models") or {}),
+                    "usage": dict(cur_st.get("usage") or {}),
+                    "started": cur_evs[0]["ts"] if cur_evs else fallback_ts,
+                    "finished": cur_evs[-1]["ts"] if cur_evs else fallback_ts,
+                }
+            )
     arch = dd / "archive"
     if not arch.is_dir():
-        return []
-    items = []
+        return items
     for d in sorted(arch.iterdir(), key=lambda x: x.name, reverse=True):
         if not d.is_dir() or not HIST_ID_RE.match(d.name):
             continue

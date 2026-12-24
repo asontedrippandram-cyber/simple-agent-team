@@ -11,6 +11,7 @@ import secrets
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 import webbrowser
@@ -22,6 +23,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import duet
 import duet_projects as dp
+from duet_core.common import safe_is_dir
 from duet_core.live_stream import LiveStreamBroker, replay_raw_log_items
 from duet_core.plan_progress import revision
 from duet_core.projects.planner import ProjectPlanner
@@ -34,6 +36,7 @@ MONITOR_INTERVAL_SEC = 2.0
 CHECK_TIMEOUT_SEC = 600
 CHECK_FLUSH_INTERVAL = 0.1
 CHECK_FLUSH_LINES = 25
+SERVER_VERSION = "2026.12.24.1"
 
 
 def _q1(qs: dict, key: str, default: str = "") -> str:
@@ -176,6 +179,7 @@ def _apply_run_config(cfg: dict, st: dict | None) -> dict:
             if cli != cfg[r]["cli"]:
                 cfg[r]["cli"] = cli
                 cfg[r].pop("bin", None)
+                cfg[r].pop("env", None)
                 cfg[r]["effort"] = ""
             if "model" in spec:
                 cfg[r]["model"] = str(spec["model"] or "")
@@ -237,6 +241,12 @@ class Controller:
     def is_running(self) -> bool:
         with self._lock:
             return self._thread is not None and self._thread.is_alive()
+
+    def is_busy(self) -> bool:
+        with self._lock:
+            chk = bool(self._check_thread and self._check_thread.is_alive())
+            running = self._thread is not None and self._thread.is_alive()
+        return running or chk or self.planner.lock.locked()
 
     def runtime_snapshot(self) -> dict:
         with self._lock:
@@ -328,22 +338,27 @@ class Controller:
         raw_p = st.get("pending") if st else None
         pending = {"role": raw_p["role"], "round": raw_p["round"], "kind": raw_p["kind"]} if isinstance(raw_p, dict) else None
         sessions = dict(st.get("sessions") or {}) if st else {}
-        agents = {
-            r: {
-                "cli": (st["agents"].get(r) if st and st.get("agents") else None) or cfg[r]["cli"],
-                "model": (
-                    st["models"].get(r)
-                    if st and isinstance(st.get("models"), dict) and r in st["models"]
-                    else cfg[r].get("model") or ""
-                ),
-                "effort": (
-                    st["efforts"].get(r)
-                    if st and isinstance(st.get("efforts"), dict) and r in st["efforts"]
-                    else str(cfg[r].get("effort") or "").strip()
-                ),
+        agents = {}
+        for r in duet.ROLES:
+            eff_cli = (st["agents"].get(r) if st and st.get("agents") else None) or cfg[r]["cli"]
+            eff_model = (
+                st["models"].get(r)
+                if st and isinstance(st.get("models"), dict) and r in st["models"]
+                else cfg[r].get("model") or ""
+            )
+            eff_effort = (
+                st["efforts"].get(r)
+                if st and isinstance(st.get("efforts"), dict) and r in st["efforts"]
+                else str(cfg[r].get("effort") or "").strip()
+            )
+            eff_args = list(cfg[r]["args"]) if isinstance(cfg[r].get("args"), list) else None
+            agents[r] = {
+                "cli": eff_cli,
+                "model": eff_model,
+                "effort": eff_effort,
+                "permission_preset": dp.infer_preset(eff_cli, eff_args),
+                "args": eff_args,
             }
-            for r in duet.ROLES
-        }
         resume_cmds = {
             r: duet.RESUME_HINT[agents[r]["cli"]].format(sid=sessions[r])
             for r in duet.ROLES
@@ -669,8 +684,13 @@ class Controller:
             def action(rl):
                 cfg = self._load_cfg(check_bins=True, st=st)
                 pm = st.get("pause_mode") or ("every" if st.get("pause_each") else "never")
+                for r in duet.ROLES:
+                    if cfg[r].get("model"):
+                        dp.record_recent_model(cfg[r]["cli"], cfg[r]["model"])
                 ia = WebInteraction()
-                team = duet.Team(self.wd, cfg, st, pause_mode=pm, bus=self.bus, interaction=ia)
+                team = duet.Team(
+                    self.wd, cfg, st, pause_mode=pm, bus=self.bus, interaction=ia, live_broker=self.live_streams
+                )
                 team.set_pending(st["blocked_role"], f"【人类回复】\n{text}\n", st["round"], kind="human")
                 self._spawn("loop", team, ia, rl, lambda: team.loop(int(st.get("max_rounds") or cfg["max_rounds"])))
 
@@ -722,11 +742,18 @@ class Controller:
             self.live_streams.reset()
             self.hub.broadcast(("_reset",))
 
+    def _check_no_external_lock(self) -> None:
+        if not self.is_running():
+            info = duet.read_lock(self.dd)
+            if info:
+                raise ApiError(409, f"外部实例运行中（{info.get('mode', '?')}, pid={info.get('pid')}），暂不允许修改任务配置")
+
     def _apply_live_role_updates(self, roles_edited: list[str], disk_cfg: dict) -> dict[str, dict]:
         effects: dict[str, dict] = {}
         if not roles_edited:
             return effects
         with self._lock:
+            self._check_no_external_lock()
             if self._team is not None:
                 for r in roles_edited:
                     effects[r] = self._team.update_role_config(r, disk_cfg[r])
@@ -755,12 +782,21 @@ class Controller:
                             "args": list(spec["args"]) if isinstance(spec.get("args"), list) else None,
                         }
                         if cli_changed:
-                            had_history = bool(
-                                st["sessions"].get(r) or st.get("phase") == "loop" or r in (st.get("boot") or {})
-                            )
-                            st["sessions"][r] = None
-                            if had_history:
-                                st.setdefault("rehydrate_roles", {})[r] = {"from_cli": prev_cli, "to_cli": cli}
+                            cur_sid = st["sessions"].get(r)
+                            by_cli = st.setdefault("sessions_by_cli", {}).setdefault(r, {})
+                            if cur_sid and prev_cli:
+                                by_cli[prev_cli] = cur_sid
+                            restored_sid = by_cli.get(cli)
+                            if restored_sid:
+                                st["sessions"][r] = restored_sid
+                                (st.get("rehydrate_roles") or {}).pop(r, None)
+                            else:
+                                had_history = bool(
+                                    cur_sid or by_cli or st.get("phase") == "loop" or r in (st.get("boot") or {})
+                                )
+                                st["sessions"][r] = None
+                                if had_history:
+                                    st.setdefault("rehydrate_roles", {})[r] = {"from_cli": prev_cli, "to_cli": cli}
                         effects[r] = {
                             "role": r,
                             "cli": cli,
@@ -788,6 +824,7 @@ class Controller:
     def update_config(self, body: dict) -> dict:
         roles_edited = [r for r in duet.ROLES if r in body]
         if roles_edited:
+            self._check_no_external_lock()
             # 预先校验目标 CLI 可执行文件（运行中热切换不应落盘后再失败）
             cur_disk = duet.load_config(self.dd)
             for r in roles_edited:
@@ -817,6 +854,7 @@ class Controller:
 
     def update_roles(self, body: dict) -> dict:
         """快速调整实施者/验证者的 Agent(CLI)、模型与思考等级；运行中与暂停态均支持热更新。"""
+        self._check_no_external_lock()
         patch = {r: body[r] for r in duet.ROLES if r in body}
         if not patch:
             raise ApiError(400, "请至少指定一个角色配置（implementer 或 verifier）")
@@ -977,8 +1015,10 @@ class ProjectManager:
         self._controllers: dict[str, Controller] = {}
         self._extra_paths: dict[str, Path] = {}
         self.default_pid: str | None = None
+        self.default_workdir: Path | None = None
         if default_workdir is not None:
             p = default_workdir.resolve()
+            self.default_workdir = p
             pid = dp.project_id_for(p)
             self._extra_paths[pid] = p
             self.default_pid = pid
@@ -994,7 +1034,7 @@ class ProjectManager:
         for item in dp.load_projects():
             if item.get("id") == pid:
                 p = Path(item["path"]).resolve()
-                return p if p.is_dir() else None
+                return p if safe_is_dir(p) else None
         return None
 
     def get(self, pid: str | None = None) -> Controller:
@@ -1006,7 +1046,7 @@ class ProjectManager:
             if ctl is not None:
                 return ctl
             p = self._find_path(target_pid)
-            if p is None or not p.is_dir():
+            if p is None or not safe_is_dir(p):
                 raise ApiError(404, f"项目不存在：{target_pid}")
             ctl = Controller(p, project_id=target_pid)
             self._controllers[target_pid] = ctl
@@ -1016,10 +1056,10 @@ class ProjectManager:
         seen: dict[str, dict] = {}
         for item in dp.load_projects():
             p = Path(item["path"]).resolve()
-            if p.is_dir():
+            if safe_is_dir(p):
                 seen[item["id"]] = dict(item)
         for pid, p in self._extra_paths.items():
-            if pid not in seen and p.is_dir():
+            if pid not in seen and safe_is_dir(p):
                 seen[pid] = {"id": pid, "path": str(p), "name": p.name, "last_opened": time.time()}
         out_list = []
         for pid, item in seen.items():
@@ -1028,6 +1068,7 @@ class ProjectManager:
                 ctl = self._controllers.get(pid)
             if ctl is not None:
                 st = ctl.get_state()
+                busy = ctl.is_busy()
                 summary = {
                     "status": st["status"],
                     "round": st["round"],
@@ -1035,7 +1076,8 @@ class ProjectManager:
                     "stage": st["stage"],
                     "stages": st["stages"],
                     "plan": st["plan"],
-                    "running": st["running"],
+                    "running": bool(st["running"] or busy),
+                    "busy": busy,
                     "is_git": st["is_git"],
                 }
             else:
@@ -1065,7 +1107,7 @@ class ProjectManager:
 
     def any_running(self) -> list[str]:
         with self._lock:
-            return [pid for pid, ctl in self._controllers.items() if ctl.is_running()]
+            return [pid for pid, ctl in self._controllers.items() if ctl.is_busy()]
 
     def remove(self, pid: str, *, directory_id: str | None = None) -> None:
         with self._lock:
@@ -1283,11 +1325,19 @@ class DuetHandler(BaseHTTPRequestHandler):
                         "default_pid": self.server.manager.default_pid,
                         "auto_plans": True,
                         "ai_planning": True,
+                        "server_version": SERVER_VERSION,
                         "roots": dp.load_settings()["roots"],
                     },
                 )
             elif path == "/api/fs/dirs":
-                self._json(200, dp.list_dirs(_q1(qs, "root"), _q1(qs, "rel")))
+                self._json(
+                    200,
+                    dp.list_dirs(_q1(qs, "root"), _q1(qs, "rel"), show_hidden=(_q1(qs, "show_hidden") == "1")),
+                )
+            elif path == "/api/fs/resolve":
+                self._json(200, dp.resolve_dir(_q1(qs, "path")))
+            elif path == "/api/fs/pick":
+                self._json(200, {"available": dp.picker_available()})
             elif path == "/api/env":
                 if _q1(qs, "planner") == "1":
                     self._json(200, dp.detect_planners())
@@ -1388,44 +1438,18 @@ class DuetHandler(BaseHTTPRequestHandler):
         if body is None:
             return
         try:
+            if path == "/api/fs/pick":
+                self._json(200, dp.pick_directory())
+                return
             if path == "/api/projects":
-                raw_planner = dp.load_settings().get("planner")
                 tpl = str(body.get("template") or "").strip()
-                goal = str(body.get("goal") or "").strip()
                 is_open = bool(body.get("path"))
                 is_fixed_tpl = (not is_open) and tpl in ("cron-next", "blank", "multistage")
-                wants_ai = (not is_fixed_tpl) and (tpl == "auto" or bool(goal))
-                config = None
-                planner_err = ""
-                if not is_fixed_tpl:
-                    if raw_planner:
-                        try:
-                            config = dp.validate_planner(raw_planner)
-                        except dp.StoreError as e:
-                            if is_open:
-                                planner_err = e.message
-                            else:
-                                raise
-                    elif wants_ai and not is_open:
-                        dp.validate_planner(raw_planner)
                 if is_open:
                     entry = dp.register_project(Path(str(body["path"])))
                 else:
-                    create_tpl = tpl if tpl else ("auto" if config else "")
-                    entry = dp.create_project({**body, "template": create_tpl})
-                if is_fixed_tpl:
-                    planning = {"status": "template"}
-                elif planner_err:
-                    planning = {"status": "error", "message": planner_err}
-                elif config and (is_open or tpl in ("", "auto")):
-                    ctl = self.server.manager.get(entry["id"])
-                    try:
-                        planning = ctl.planner.generate(config, goal)
-                    except dp.StoreError as e:
-                        # Registration succeeded. Keep the project accessible for recovery.
-                        planning = {"status": "error", "message": e.message}
-                else:
-                    planning = {"status": "skipped"}
+                    entry = dp.create_project(body)
+                planning = {"status": "template" if is_fixed_tpl else "skipped"}
                 self._json(200 if is_open else 201, {"project": entry, "planning": planning})
                 return
             if path == "/api/shutdown":
@@ -1438,19 +1462,58 @@ class DuetHandler(BaseHTTPRequestHandler):
 
                 threading.Thread(target=_stop, daemon=True).start()
                 return
+            if path == "/api/restart":
+                port = self.server.actual_port
+                host = self.server.bind_host
+                default_wd = self.server.manager.default_workdir
+                self._json(200, {"ok": True, "restarting": True})
+
+                def _restart():
+                    time.sleep(0.05)
+                    self.server.manager.shutdown_all()
+                    self.server.shutdown()
+                    self.server.server_close()
+                    entry = duet.TOOL_DIR / "tandem.py"
+                    log_dir = dp.duet_home()
+                    cmd = [sys.executable, "-B", str(entry)]
+                    if default_wd is not None:
+                        cmd += ["-C", str(default_wd), "serve"]
+                    else:
+                        cmd += ["serve", "--home"]
+                    cmd += ["--host", host, "--port", str(port), "--no-open"]
+                    with open(log_dir / "server.log", "a", encoding="utf-8") as logf:
+                        subprocess.Popen(
+                            cmd,
+                            stdin=subprocess.DEVNULL,
+                            stdout=logf,
+                            stderr=logf,
+                            env={**os.environ, "PATH": duet.search_path()},
+                            start_new_session=True,
+                        )
+
+                threading.Thread(target=_restart, daemon=True).start()
+                return
             pid, sub = self._split_project_route(path)
             ctl = self.server.manager.get(pid)
             self._handle_project_post(ctl, sub, body)
         except (ApiError, dp.StoreError) as e:
-            self._json(e.status, {"error": e.message})
+            payload = {"error": e.message}
+            if getattr(e, "detail", ""):
+                payload["detail"] = e.detail
+            self._json(e.status, payload)
         except duet.DuetError as e:
             self._json(400, {"error": str(e)})
 
     def _handle_project_post(self, ctl: Controller, sub: str, body: dict) -> None:
         if sub == "/plan/generate":
             config = dp.validate_planner(dp.load_settings()["planner"])
-            result = ctl.planner.generate(config, str(body.get("goal") or ""), force=True)
+            force = bool(body.get("force", True))
+            result = ctl.planner.generate(config, str(body.get("goal") or ""), force=force)
             self._json(200, result)
+            return
+        if sub == "/plan/cancel":
+            ctl.planner.cancel()
+            self._json(200, {"status": "cancelled"})
             return
         if sub == "/plan/outline":
             self._json(200, dp.plan_outline(str(body.get("text") or "")))

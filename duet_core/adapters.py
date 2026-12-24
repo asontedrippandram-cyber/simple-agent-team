@@ -267,8 +267,16 @@ class Agent:
             decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
             buf = ""
             try:
+                post_exit_drains = 0
                 while True:
-                    ready = sel.select(timeout=0.2)
+                    with self._proc_lock:
+                        stopped_now = self._cancelled or bool(stop_event and stop_event.is_set())
+                    if stopped_now and p.poll() is None:
+                        _kill_proc_group(p, pgid=p.pid, grace=0.1)
+                    if killed or stopped_now:
+                        break
+                    exited = p.poll() is not None
+                    ready = sel.select(timeout=0.0 if exited else 0.2)
                     if ready:
                         chunk = os.read(stdout_fd, 65536)
                         if not chunk:
@@ -277,14 +285,12 @@ class Agent:
                         while "\n" in buf:
                             ln, buf = buf.split("\n", 1)
                             handle_line(ln + "\n")
+                        if exited:
+                            post_exit_drains += 1
+                            if post_exit_drains >= 8:
+                                break
                         continue
-                    # No data ready for 0.2s: if main process already exited (e.g. killed/timed out
-                    # or exited while a setsid grandchild kept stdout open), stop waiting.
-                    if p.poll() is not None:
-                        break
-                    with self._proc_lock:
-                        stopped_now = self._cancelled or bool(stop_event and stop_event.is_set())
-                    if (killed or stopped_now) and p.poll() is not None:
+                    if exited:
                         break
                 tail = buf + decoder.decode(b"", final=True)
                 if tail:
@@ -307,6 +313,10 @@ class Agent:
                 raise
             finally:
                 sel.close()
+                try:
+                    p.stdout.close()
+                except OSError:
+                    pass
                 timer.cancel()
                 with self._proc_lock:
                     was_cancelled = self._cancelled or bool(stop_event and stop_event.is_set())
@@ -396,7 +406,7 @@ class Codex(Agent):
         if self.model:
             cmd += ["-m", self.model]
         if self.effort:
-            cmd += ["--effort", self.effort]
+            cmd += ["-c", f'model_reasoning_effort="{self.effort}"']
         cmd += self.args
         if session:
             cmd.append(session)
@@ -533,8 +543,18 @@ class OpenCode(Agent):
         cmd = [self.bin, "run", "--format", "json"]
         if session:
             cmd += ["--session", session]
-        if self.model:
-            model_arg = self.model if ("#" in self.model or not self.effort) else f"{self.model}#{self.effort}"
+        eff_model = self.model
+        if not eff_model and self.effort:
+            try:
+                from .projects.envdetect import discover_models_opencode
+
+                def_m, _ = discover_models_opencode(self.bin)
+                eff_model = def_m or ""
+            except Exception:
+                eff_model = ""
+        if eff_model:
+            base = eff_model.split("#", 1)[0]
+            model_arg = f"{base}#{self.effort}" if self.effort else eff_model
             cmd += ["--model", model_arg]
         return cmd + self.args + [prompt], session, False
 

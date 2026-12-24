@@ -241,7 +241,7 @@
     const countItems = items.length && (stages === 1 || headings.every((_, i) => items.some(x => x.stage === i + 1)));
     const total = countItems ? items.length : stages;
     const done = countItems ? completed : passed.size;
-    const percent = Math.floor(100 * done / total);
+    const percent = Math.round(100 * done / total);
     summary.hidden = !compatible && !items.length && stages === 1;
     $("progress-total").textContent = "已完成 " + done + " / " + total + (countItems ? " 项" : " 阶段");
     const stageSummary = countItems && stages > 1 ? "已通过 " + passed.size + " / " + stages + " 阶段" : "";

@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="duet-token" content="__DUET_TOKEN__">
 <meta name="duet-default-pid" content="__DEFAULT_PID__">
+<meta name="duet-ui-version" content="2026.12.24.1">
 <title>双轨同行 · Tandem</title>
 <link rel="icon" type="image/svg+xml" href="../assets/tandem-logo.svg">
 <script src="/ui/appearance.js"></script>
@@ -93,6 +94,7 @@ header {
 .pill[data-status="waiting"], .pill[data-status="blocked"] { background: var(--block-bg); color: var(--block-fg); }
 .pill[data-status="error"] { background: var(--fail-bg); color: var(--fail-fg); }
 .pill-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
+.pill[data-status="idle"] .pill-dot, .pill[data-status="stopped"] .pill-dot { background: var(--muted); }
 .pill[data-status="running"] .pill-dot { animation: pulse 1.3s ease-in-out infinite; }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
 .bg-run-btn { margin-left: auto; border: none; cursor: pointer; }
@@ -107,6 +109,12 @@ header {
 #conn-banner[data-kind="warn"] {
   background: var(--block-bg); color: var(--block-fg);
   border-bottom-color: color-mix(in srgb, var(--block-fg) 28%, var(--border));
+}
+#error-banner {
+  background: var(--fail-bg); color: var(--fail-fg);
+  border-bottom: 1px solid color-mix(in srgb, var(--fail-fg) 28%, var(--border));
+  padding: 8px 22px; display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; font-size: 13px; font-weight: 500; flex-shrink: 0; flex-wrap: wrap;
 }
 
 /* Buttons */
@@ -278,7 +286,10 @@ button.sm { font-size: 12.5px; padding: 4px 10px; border-radius: 8px; }
   width: auto; flex: 1; min-width: 110px; padding: 6px 8px; border-radius: 8px;
   border: none; background: transparent; color: var(--text);
   font: inherit; font-size: 13.5px; line-height: 1.45; resize: none; min-height: 34px; max-height: 120px;
-  outline: none;
+  outline: none; overflow-x: hidden; text-overflow: ellipsis;
+}
+#composer::placeholder {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 #composer:disabled { opacity: .55; cursor: not-allowed; }
 .key-hint { font-size: 11px; color: var(--muted); white-space: nowrap; }
@@ -372,7 +383,7 @@ input[type="text"]:focus, input[type="number"]:focus, select:focus, textarea:foc
 }
 #drawer-backdrop.open { opacity: 1; pointer-events: auto; }
 #drawer {
-  position: fixed; top: 0; right: 0; bottom: 0; width: min(740px, 94vw);
+  position: fixed; top: 0; right: 0; bottom: 0; width: min(720px, 60vw);
   background: var(--surface); border-left: 1px solid var(--border);
   border-radius: 18px 0 0 18px; box-shadow: var(--shadow);
   display: flex; flex-direction: column; transform: translateX(102%);
@@ -468,7 +479,7 @@ input[type="text"]:focus, input[type="number"]:focus, select:focus, textarea:foc
 .menu-btn { border: none; background: transparent; text-align: left; padding: 8px 11px; border-radius: 9px; width: 100%; box-shadow: none; }
 .menu-btn:hover:not(:disabled) { background: var(--surface-2); border-color: transparent; }
 .cmd-row { display: flex; align-items: center; gap: 8px; padding: 5px 0; }
-.cmd-code { flex: 1; font-family: var(--font-mono); font-size: 12px; background: var(--code-bg); border: 1px solid var(--border); padding: 6px 10px; border-radius: 8px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
+.cmd-code { flex: 1; font-family: var(--font-mono); font-size: 12px; background: var(--code-bg); border: 1px solid var(--border); padding: 6px 10px; border-radius: 8px; overflow-x: auto; white-space: pre-wrap; word-break: normal; overflow-wrap: normal; }
 
 dialog {
   border: 1px solid var(--border); border-radius: 18px; background: var(--surface);
@@ -529,8 +540,20 @@ dialog .check-row { margin: 4px 0; font-size: 13px; }
 }
 .help-flow {
   font-family: var(--font-mono); font-size: 12.5px; background: var(--code-bg);
+  background-image:
+    linear-gradient(to right, var(--code-bg), var(--code-bg)),
+    linear-gradient(to right, var(--code-bg), var(--code-bg)),
+    linear-gradient(to right, color-mix(in srgb, var(--text) 14%, transparent), transparent),
+    linear-gradient(to left, color-mix(in srgb, var(--text) 14%, transparent), transparent);
+  background-position: left center, right center, left center, right center;
+  background-repeat: no-repeat;
+  background-size: 20px 100%, 20px 100%, 14px 100%, 14px 100%;
+  background-attachment: local, local, scroll, scroll;
   border: 1px solid var(--border); border-radius: 11px; padding: 13px 16px;
   overflow-x: auto; white-space: pre; line-height: 1.62; margin: 11px 0;
+}
+@media (max-width: 1100px) {
+  .help-flow { font-size: 11.5px; padding: 11px 12px; }
 }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 9px; margin-top: 12px; flex-wrap: wrap; }
 
@@ -552,7 +575,7 @@ dialog .check-row { margin: 4px 0; font-size: 13px; }
   .help-toc { display: none; }
   .card { max-width: none; }
   .cache-summary { margin-left: 0; }
-  #drawer { border-radius: 0; }
+  #drawer { width: 100vw; border-radius: 0; }
 }
 @media (max-width: 640px) {
   header { padding: 9px 14px; }
@@ -590,10 +613,7 @@ dialog .check-row { margin: 4px 0; font-size: 13px; }
   <section class="project-rail" aria-label="项目列表">
     <div class="rail-head">
       <strong>项目</strong>
-      <button id="btn-open-dir" class="icon-btn" aria-label="打开已有目录" title="打开已有目录">
-        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 15V5a1.5 1.5 0 0 1 1.5-1.5h4L10 6h5a1.5 1.5 0 0 1 1.5 1.5V9M2 15l2.5-6H19l-2.6 6.4a1.6 1.6 0 0 1-1.5 1H3.5A1.5 1.5 0 0 1 2 15Z"/></svg>
-      </button>
-      <button id="btn-new-project" class="icon-btn" aria-label="新建项目" title="新建项目">
+      <button id="btn-new-project" class="icon-btn" aria-label="添加项目" title="添加项目">
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v14M3 10h14"/></svg>
       </button>
     </div>
@@ -652,61 +672,16 @@ dialog .check-row { margin: 4px 0; font-size: 13px; }
         </button>
         <div class="popover" id="project-actions" hidden>
           <div class="menu-caption" id="project-path"></div>
-          <button class="menu-btn" id="project-add">新建项目</button>
-          <button class="menu-btn" id="project-open">打开已有目录</button>
+          <button class="menu-btn" id="project-add">添加项目</button>
           <button class="menu-btn" id="project-git">初始化 Git</button>
           <button class="menu-btn danger" id="project-remove">删除项目</button>
         </div>
       </div>
       <span id="view-crumb" class="view-crumb"></span>
+      <div id="agents-pair" class="agents-pair" hidden></div>
       <button id="bg-run-pill" type="button" class="pill bg-run-btn" data-status="idle" hidden><span class="pill-dot"></span><span id="bg-run-text"></span></button>
       <span id="status" class="pill" data-status="idle" hidden><span class="pill-dot"></span><span id="status-text">空闲</span></span>
     </div>
-    <div id="agents-pair" class="agents-pair" hidden></div>
-        <svg class="swift-only sky" viewBox="0 0 640 210" aria-hidden="true">
-          <defs>
-            <linearGradient id="dawn" x2="0" y2="1">
-              <stop stop-color="var(--sky)"/><stop offset=".72" stop-color="var(--horizon)"/>
-              <stop offset="1" stop-color="var(--bg)"/>
-            </linearGradient>
-            <linearGradient id="range" x2="0" y2="1">
-              <stop stop-color="var(--ridge)"/><stop offset="1" stop-color="var(--bg)"/>
-            </linearGradient>
-            <radialGradient id="sunrise">
-              <stop stop-color="#ffd983" stop-opacity=".58"/><stop offset="1" stop-color="#ffdbac" stop-opacity="0"/>
-            </radialGradient>
-            <path id="spark" d="M0 -10Q1 -1 10 0Q1 1 0 10Q-1 1 -10 0Q-1 -1 0 -10Z"/>
-          </defs>
-          <g class="landscape">
-            <path fill="url(#dawn)" d="M0 0H640V210H0Z"/>
-            <circle cx="470" cy="46" r="90" fill="url(#sunrise)"/>
-            <g fill="url(#range)">
-              <path opacity=".24" d="M0 115Q67 97 153 121T316 113T481 134Q539 119 640 73V210H0Z"/>
-              <path opacity=".37" d="M0 95C110 101 180 150 279 149S426 93 523 119S596 129 640 112V210H0Z"/>
-              <path opacity=".55" d="M0 144C173 62 278 178 394 167S560 128 640 96V210H0Z"/>
-              <path opacity=".75" d="M0 155Q97 114 205 147T385 170C486 119 557 176 640 130V210H0Z"/>
-            </g>
-            <g fill="none" stroke="var(--orbit)">
-              <path opacity=".4" d="M64 119C206 12 274 210 529 36"/>
-              <path stroke-dasharray="2 5" stroke-linecap="round" opacity=".8" d="M125 169C202 87 249 103 351 66S538 43 606 9"/>
-            </g>
-          </g>
-          <g fill="var(--lead)">
-            <use href="../assets/tandem-logo.svg#swift" transform="translate(363 53) rotate(-19) scale(.77)"/>
-            <use href="#spark" transform="translate(285 44) scale(.58)" opacity=".6"/>
-            <use href="#spark" transform="translate(539 86) scale(.44)" opacity=".7"/>
-          </g>
-          <g fill="var(--reply)">
-            <use href="../assets/tandem-logo.svg#swift" transform="translate(290 87) rotate(-10) scale(.61)"/>
-            <use href="#spark" transform="translate(240 83) scale(.74)" opacity=".7"/>
-            <use href="#spark" transform="translate(571 32) scale(.68)" opacity=".7"/>
-          </g>
-          <g fill="var(--star)">
-            <use href="#spark" transform="translate(470 46) scale(1.68)"/>
-            <use href="#spark" transform="translate(399 111) scale(.66)"/>
-            <use href="#spark" transform="translate(334 36) scale(.45)"/>
-          </g>
-        </svg>
   </header>
 
   <div id="conn-banner" hidden>
@@ -716,8 +691,56 @@ dialog .check-row { margin: 4px 0; font-size: 13px; }
       <button id="btn-conn-reload" type="button" class="sm primary">重新加载页面</button>
     </div>
   </div>
+  <div id="error-banner" role="alert" hidden>
+    <span id="error-banner-msg"></span>
+    <button id="error-banner-close" type="button" class="sm">关闭</button>
+  </div>
 
   <section id="welcome" class="view" hidden>
+    <svg class="swift-only sky" viewBox="0 0 640 210" aria-hidden="true">
+      <defs>
+        <linearGradient id="dawn" x2="0" y2="1">
+          <stop stop-color="var(--sky)"/><stop offset=".72" stop-color="var(--horizon)"/>
+          <stop offset="1" stop-color="var(--bg)"/>
+        </linearGradient>
+        <linearGradient id="range" x2="0" y2="1">
+          <stop stop-color="var(--ridge)"/><stop offset="1" stop-color="var(--bg)"/>
+        </linearGradient>
+        <radialGradient id="sunrise">
+          <stop stop-color="#ffd983" stop-opacity=".58"/><stop offset="1" stop-color="#ffdbac" stop-opacity="0"/>
+        </radialGradient>
+        <path id="spark" d="M0 -10Q1 -1 10 0Q1 1 0 10Q-1 1 -10 0Q-1 -1 0 -10Z"/>
+      </defs>
+      <g class="landscape">
+        <path fill="url(#dawn)" d="M0 0H640V210H0Z"/>
+        <circle cx="470" cy="46" r="90" fill="url(#sunrise)"/>
+        <g fill="url(#range)">
+          <path opacity=".24" d="M0 115Q67 97 153 121T316 113T481 134Q539 119 640 73V210H0Z"/>
+          <path opacity=".37" d="M0 95C110 101 180 150 279 149S426 93 523 119S596 129 640 112V210H0Z"/>
+          <path opacity=".55" d="M0 144C173 62 278 178 394 167S560 128 640 96V210H0Z"/>
+          <path opacity=".75" d="M0 155Q97 114 205 147T385 170C486 119 557 176 640 130V210H0Z"/>
+        </g>
+        <g fill="none" stroke="var(--orbit)">
+          <path opacity=".4" d="M64 119C206 12 274 210 529 36"/>
+          <path stroke-dasharray="2 5" stroke-linecap="round" opacity=".8" d="M125 169C202 87 249 103 351 66S538 43 606 9"/>
+        </g>
+      </g>
+      <g fill="var(--lead)">
+        <use href="../assets/tandem-logo.svg#swift" transform="translate(363 53) rotate(-19) scale(.77)"/>
+        <use href="#spark" transform="translate(285 44) scale(.58)" opacity=".6"/>
+        <use href="#spark" transform="translate(539 86) scale(.44)" opacity=".7"/>
+      </g>
+      <g fill="var(--reply)">
+        <use href="../assets/tandem-logo.svg#swift" transform="translate(290 87) rotate(-10) scale(.61)"/>
+        <use href="#spark" transform="translate(240 83) scale(.74)" opacity=".7"/>
+        <use href="#spark" transform="translate(571 32) scale(.68)" opacity=".7"/>
+      </g>
+      <g fill="var(--star)">
+        <use href="#spark" transform="translate(470 46) scale(1.68)"/>
+        <use href="#spark" transform="translate(399 111) scale(.66)"/>
+        <use href="#spark" transform="translate(334 36) scale(.45)"/>
+      </g>
+    </svg>
     <h2>打开你的第一个项目</h2>
     <p id="project-summary">从一份方案开始，让实施者和验证者一起工作。</p>
     <div class="banner-actions">
@@ -750,13 +773,13 @@ dialog .check-row { margin: 4px 0; font-size: 13px; }
         <span id="plan-dirty-badge" class="badge blocked" hidden>未保存</span>
         <span id="plan-ro-badge" class="badge" hidden>只读</span>
         <button id="btn-edit-plan" class="plain text-action" hidden>编辑</button>
+        <button id="btn-cancel-plan" type="button" class="sm" hidden>取消</button>
         <button id="btn-save-plan" class="primary sm" title="保存 (⌘/Ctrl+S)" hidden>保存</button>
         <button id="btn-plan-more" class="icon-btn" aria-expanded="false" aria-controls="plan-actions" title="方案选项" aria-label="方案选项">
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h.1m5.9 0h.1m5.9 0h.1" stroke-width="3"/></svg>
         </button>
         <div id="plan-actions" class="popover" hidden>
-          <button id="btn-run-this-plan" class="menu-btn">用此方案新建任务</button>
-          <button id="btn-plan-create" class="menu-btn">新建方案</button>
+          <button id="btn-run-this-plan" class="menu-btn">新建任务</button>
           <button id="btn-plan-import" class="menu-btn">导入方案</button>
           <button id="btn-ai-plan" class="menu-btn" hidden>AI 分析进度并生成方案</button>
           <button id="btn-rescan-plan" class="menu-btn">重新匹配项目方案</button>
@@ -765,9 +788,17 @@ dialog .check-row { margin: 4px 0; font-size: 13px; }
         </div>
       </div>
       <div id="analysis-note" hidden role="status">
-        <span id="analysis-message"></span>
-        <button class="plain text-action" id="analysis-retry">重试</button>
-        <button class="plain text-action" id="analysis-settings">更换模型</button>
+        <div class="banner-row">
+          <span id="analysis-message"></span>
+          <div class="banner-actions">
+            <button class="plain text-action" id="analysis-retry">重试</button>
+            <button class="plain text-action" id="analysis-settings">更换模型</button>
+          </div>
+        </div>
+        <details id="analysis-detail-wrap" hidden>
+          <summary>详细信息</summary>
+          <pre id="analysis-detail-pre" class="banner-pre"></pre>
+        </details>
       </div>
       <div id="plans-empty" class="empty-hint" hidden>
         <svg class="empty-document" viewBox="0 0 80 80" aria-hidden="true">
@@ -776,14 +807,14 @@ dialog .check-row { margin: 4px 0; font-size: 13px; }
           <path d="M57 38Q58 53 73 54Q58 55 57 70Q56 55 41 54Q56 53 57 38" fill="var(--star,var(--accent-brand))"/>
         </svg>
         <strong id="plan-empty-title">还没有方案</strong>
-        <span id="plan-empty-tip" class="mono-sm">放入实施计划和验证计划后，返回工作台即可自动识别。</span>
+        <span id="plan-empty-tip" class="mono-sm">放入方案和验证方案后，返回工作台即可自动识别。</span>
         <button id="btn-ai-empty" class="primary" hidden>AI 生成方案</button>
         <button id="btn-choose-plan" class="primary" hidden>选择方案</button>
         <button id="btn-new-plan-empty" type="button" class="primary">新建方案</button>
         <button id="btn-import-empty" class="plain text-action">导入 Markdown</button>
       </div>
       <div id="verification-row" hidden>
-        <label for="verification-select">验证计划</label>
+        <label for="verification-select">验证方案</label>
         <select id="verification-select"></select>
         <button id="verification-open" class="plain text-action" type="button">查看</button>
       </div>
@@ -820,20 +851,19 @@ dialog .check-row { margin: 4px 0; font-size: 13px; }
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 10h4l3-7 3 14 2.5-7H18"/></svg>
         <h2>协作进度</h2>
         <span id="round" class="round-label"></span>
-        <button id="btn-start" hidden>新任务</button>
-        <button id="btn-continue" hidden>继续</button>
+        <button id="btn-start" hidden>新建任务</button>
+        <button id="btn-continue" hidden>继续任务</button>
         <button id="btn-pause" class="sm" hidden>本轮后暂停</button>
         <button id="btn-stop" class="sm danger" hidden>停止</button>
         <button id="btn-more" class="icon-btn" aria-label="更多任务操作" title="更多任务操作" aria-controls="more-popover" aria-expanded="false">
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h.1m5.9 0h.1m5.9 0h.1" stroke-width="3"/></svg>
         </button>
         <div id="more-popover" class="popover" hidden>
-          <button id="btn-open-live" class="menu-btn">实时实况窗口（只读）</button>
-          <button id="btn-open-session" class="menu-btn">会话（全往来与追问）</button>
+          <button id="btn-open-session" class="menu-btn">会话</button>
           <button id="btn-open-changes" class="menu-btn">查看任务改动</button>
-          <button id="btn-open-log" class="menu-btn">查看原始日志</button>
+          <button id="btn-open-preflight" class="menu-btn">预检</button>
           <button id="btn-takeover" class="menu-btn">复制终端接管命令</button>
-          <button id="btn-reset" class="menu-btn">归档并清空</button>
+          <button id="btn-reset" class="menu-btn">归档任务</button>
         </div>
         <div id="takeover-popover" class="popover" hidden></div>
       </div>
@@ -847,21 +877,19 @@ dialog .check-row { margin: 4px 0; font-size: 13px; }
           <strong id="monitor-phase" role="status"></strong>
           <span id="monitor-round"></span>
           <span id="monitor-count"></span>
-          <span id="monitor-elapsed" title="从最近一次启动或继续运行开始计算，含等待确认时间"></span>
+          <span id="monitor-elapsed" title="从最近一次开始或续跑计算，含等待确认时间"></span>
         </div>
         <div class="monitor-roles">
-          <div id="live-implementer" class="monitor-role" data-role="implementer" role="button" tabindex="0" title="点击打开实施者只读实况窗口">
+          <div id="live-implementer" class="monitor-role" data-role="implementer" role="button" tabindex="0" title="点击打开实施者实况">
             <div><strong>实施者</strong><span id="phase-implementer"></span><time id="timer-implementer"></time>
-              <button class="plain role-live" type="button" data-live-role="implementer" aria-label="打开实施者只读实况窗口">实况</button>
-              <button class="plain role-log" type="button" data-log-role="implementer" aria-label="查看实施者原始日志">日志</button>
+              <button class="plain role-live" type="button" data-live-role="implementer" aria-label="打开实施者实况">实况</button>
             </div>
             <div class="process-state" id="process-implementer"></div>
             <div class="last-action" id="action-implementer"></div>
           </div>
-          <div id="live-verifier" class="monitor-role" data-role="verifier" role="button" tabindex="0" title="点击打开验证者只读实况窗口">
+          <div id="live-verifier" class="monitor-role" data-role="verifier" role="button" tabindex="0" title="点击打开验证者实况">
             <div><strong>验证者</strong><span id="phase-verifier"></span><time id="timer-verifier"></time>
-              <button class="plain role-live" type="button" data-live-role="verifier" aria-label="打开验证者只读实况窗口">实况</button>
-              <button class="plain role-log" type="button" data-log-role="verifier" aria-label="查看验证者原始日志">日志</button>
+              <button class="plain role-live" type="button" data-live-role="verifier" aria-label="打开验证者实况">实况</button>
             </div>
             <div class="process-state" id="process-verifier"></div>
             <div class="last-action" id="action-verifier"></div>
@@ -871,7 +899,7 @@ dialog .check-row { margin: 4px 0; font-size: 13px; }
       <div id="next-banner" data-status="idle"></div>
       <div id="plan-roadmap" hidden></div>
       <div id="run-mobile-tabs">
-        <button type="button" class="tab-chip" aria-pressed="false" data-mtab-btn="live">实时动态</button>
+        <button type="button" class="tab-chip" aria-pressed="false" data-mtab-btn="live">动态</button>
         <button type="button" class="tab-chip active" aria-pressed="true" data-mtab-btn="timeline">时间线 <span id="timeline-count"></span></button>
         <span id="cache-summary" class="cache-summary"></span>
         <select id="activity-filter" aria-label="筛选角色动态" hidden>
@@ -882,8 +910,8 @@ dialog .check-row { margin: 4px 0; font-size: 13px; }
         <section class="pane-left">
           <div id="timeline"></div>
         </section>
-        <section class="pane-right" aria-label="实时动态">
-          <div id="activity-feed" tabindex="0" aria-label="运行记录，最新动态在上方"></div>
+        <section class="pane-right" aria-label="动态">
+          <div id="activity-feed" tabindex="0" aria-label="动态，最新消息在上方"></div>
           <button type="button" id="feed-latest" class="sm" hidden>↑ 回到最新</button>
         </section>
       </div>
@@ -933,101 +961,104 @@ dialog .check-row { margin: 4px 0; font-size: 13px; }
     <button id="tab-sent" class="tab-btn">发送</button>
     <button id="tab-changes" class="tab-btn">改动</button>
     <button id="tab-session" class="tab-btn">会话</button>
-    <button id="tab-log" class="tab-btn">日志</button>
+    <button id="tab-log" class="tab-btn">原始日志</button>
   </div>
   <div id="drawer-toolbar" class="plans-bar" hidden></div>
   <div id="drawer-body" class="drawer-body md-body"></div>
 </aside>
 
-<!-- 3-Step Start Wizard (#start-dialog) -->
-<dialog id="start-dialog">
-  <h3>启动新任务</h3>
-  <div class="wiz-steps">
-    <button type="button" class="wiz-step active" data-wstep="1">1. 方案</button>
-    <button type="button" class="wiz-step" data-wstep="2">2. 角色与模型</button>
-    <button type="button" class="wiz-step" data-wstep="3">3. 规则与预检</button>
-  </div>
+<!-- Single-Screen Start Confirm (#start-dialog) -->
+<dialog id="start-dialog" aria-labelledby="start-dialog-title">
+  <h3 id="start-dialog-title">启动确认</h3>
   <form id="start-form" method="dialog">
-    <div data-wpanel="1">
-      <div class="form-row">
-        <label for="dlg-plan">方案文件</label>
-        <select id="dlg-plan"></select>
-        <input id="dlg-plan-custom" type="text" placeholder="或输入方案路径，如 PLAN.md" hidden>
+    <div class="confirm-section">
+      <div class="banner-row">
+        <span class="confirm-label">方案</span>
+        <span id="wiz-plan-summary" class="confirm-summary"></span>
+        <button type="button" id="wiz-plan-toggle" class="plain text-action">更改</button>
       </div>
-      <div class="form-row" id="wiz-verification-row" hidden>
-        <label for="dlg-verification">关联验证计划</label>
-        <select id="dlg-verification"></select>
+      <div id="wiz-plan-editor" hidden style="margin-top:8px">
+        <div class="form-row">
+          <label for="dlg-plan">方案文件</label>
+          <select id="dlg-plan"></select>
+          <input id="dlg-plan-custom" type="text" placeholder="或输入方案路径，如 PLAN.md" hidden>
+        </div>
+        <div class="form-row" id="wiz-verification-row" hidden>
+          <label for="dlg-verification">验证方案</label>
+          <select id="dlg-verification"></select>
+        </div>
+        <div id="wiz-outline" class="mono-sm"></div>
       </div>
-      <div id="wiz-outline" class="mono-sm"></div>
     </div>
-    <div data-wpanel="2" hidden>
-      <div class="banner-row" style="margin-bottom:10px">
-        <span id="wiz-env-summary" class="mono-sm">正在检测本机已安装的 Agent 与模型…</span>
-        <button type="button" id="btn-wiz-redetect" class="sm">重新检测</button>
+
+    <div class="confirm-section">
+      <div class="banner-row">
+        <span class="confirm-label">角色</span>
+        <span id="wiz-roles-summary" class="confirm-summary"></span>
+        <button type="button" id="wiz-roles-toggle" class="plain text-action">更改</button>
       </div>
-      <div class="form-row">
-        <label>实施者（Agent / 模型 / 思考等级 / 权限）</label>
-        <div class="form-grid">
-          <select id="dlg-impl-cli"></select>
-          <select id="dlg-impl-model-sel"></select>
+      <div id="wiz-roles-editor" hidden style="margin-top:8px">
+        <div class="banner-row" style="margin-bottom:8px">
+          <span id="wiz-env-summary" class="mono-sm">正在检测本机已安装的 Agent 与模型…</span>
+          <button type="button" id="btn-wiz-redetect" class="sm">重新检测</button>
         </div>
-        <input id="dlg-impl-model" type="text" placeholder="输入自定义模型 ID" hidden style="margin-top:6px">
-        <div class="form-grid" style="margin-top:6px">
-          <select id="dlg-impl-effort" aria-label="实施者思考等级"></select>
-          <select id="dlg-impl-preset">
-            <option value="standard">权限：标准（推荐）</option>
-            <option value="full">权限：完全放开</option>
-            <option value="custom">权限：自定义参数</option>
-          </select>
+        <div class="roles-grid">
+          <div id="wiz-impl-slot"></div>
+          <div id="wiz-verify-slot"></div>
         </div>
-        <div id="wiz-impl-preset-hint" class="mono-sm"></div>
-        <input id="dlg-impl-args" type="text" placeholder="自定义参数（空格分隔，留空表示不传额外权限参数）" hidden style="margin-top:4px">
       </div>
-      <div class="form-row">
-        <label>验证者（Agent / 模型 / 思考等级 / 权限）</label>
-        <div class="form-grid">
-          <select id="dlg-verify-cli"></select>
-          <select id="dlg-verify-model-sel"></select>
-        </div>
-        <input id="dlg-verify-model" type="text" placeholder="输入自定义模型 ID" hidden style="margin-top:6px">
-        <div class="form-grid" style="margin-top:6px">
-          <select id="dlg-verify-effort" aria-label="验证者思考等级"></select>
-          <select id="dlg-verify-preset">
-            <option value="standard">权限：标准（推荐）</option>
-            <option value="full">权限：完全放开</option>
-            <option value="custom">权限：自定义参数</option>
-          </select>
-        </div>
-        <div id="wiz-verify-preset-hint" class="mono-sm"></div>
-        <input id="dlg-verify-args" type="text" placeholder="自定义参数（空格分隔，留空表示不传额外权限参数）" hidden style="margin-top:4px">
-      </div>
-      <div class="mono-sm" style="margin-bottom:8px">Agent 与可选模型均自动从本机系统配置与各 CLI 动态探测（含 Magpie 等路由配置）；如需临时指定其它模型，可选「自定义模型名…」。</div>
-      <div id="wiz-perm-warn" class="event-note warning" hidden></div>
-      <div id="wiz-same-cli-warn" class="event-note warning" hidden style="margin-top:6px">实施者与验证者使用了相同的 CLI 和模型，建议搭配不同模型以降低偏差相关性。</div>
+      <div id="wiz-perm-warn" class="event-note warning" hidden style="margin-top:8px"></div>
+      <div id="wiz-same-cli-warn" class="event-note warning" hidden style="margin-top:6px"></div>
     </div>
-    <div data-wpanel="3" hidden>
-      <div id="launch-summary"></div>
-      <div class="form-row"><label for="dlg-rounds">每阶段轮次上限</label><input id="dlg-rounds" type="number" min="1" max="99" value="5"></div>
-      <div class="form-row">
-        <label>暂停策略</label>
-        <label class="check-row"><input type="radio" name="pause_mode" value="never"> 从不暂停</label>
-        <label class="check-row"><input type="radio" name="pause_mode" value="stage" checked> 仅阶段切换时（推荐用于多阶段）</label>
-        <label class="check-row"><input type="radio" name="pause_mode" value="every"> 每次转交前暂停</label>
+
+    <div class="confirm-section">
+      <div class="form-grid">
+        <div class="form-row" style="margin-bottom:0">
+          <label for="dlg-rounds">每阶段轮次上限</label>
+          <input id="dlg-rounds" type="number" min="1" max="99" value="5">
+        </div>
+        <div class="form-row" style="margin-bottom:0">
+          <label>暂停策略</label>
+          <label class="check-row"><input type="radio" name="pause_mode" value="never"> 从不暂停</label>
+          <label class="check-row"><input type="radio" name="pause_mode" value="stage" checked> 仅阶段切换时（推荐）</label>
+          <label class="check-row"><input type="radio" name="pause_mode" value="every"> 每次转交前暂停</label>
+        </div>
       </div>
-      <div class="form-row">
-        <div class="banner-row"><label>启动前预检</label><button type="button" id="btn-wiz-ping" class="sm">连通性测试</button></div>
-        <div id="wiz-preflight"></div>
-      </div>
-      <div class="form-row"><label>等价命令摘要</label><code id="wiz-cmd-summary" class="cmd-code"></code></div>
-      <div id="wiz-submit-error" class="event-note error" hidden></div>
     </div>
+
+    <div class="confirm-section">
+      <div class="banner-row" style="margin-bottom:6px">
+        <span class="confirm-label">预检</span>
+        <div class="banner-actions">
+          <button type="button" id="btn-wiz-ping" class="sm">连通性测试</button>
+          <button type="button" id="btn-wiz-recheck" class="sm">重新预检</button>
+        </div>
+      </div>
+      <div id="wiz-preflight"></div>
+    </div>
+
+    <details id="wiz-cmd-details" class="confirm-details">
+      <summary>等价命令</summary>
+      <code id="wiz-cmd-summary" class="cmd-code" style="display:block;margin-top:6px"></code>
+    </details>
+
+    <div id="wiz-submit-error" class="event-note error" hidden style="margin-top:8px"></div>
     <div class="dialog-actions">
       <button type="button" id="dlg-cancel">取消</button>
-      <button type="button" id="wiz-prev" hidden>上一步</button>
-      <button type="button" id="wiz-next" class="primary">下一步</button>
-      <button type="submit" id="wiz-submit" class="primary" hidden>开始任务</button>
+      <button type="button" id="wiz-force-submit" hidden>仍要开始</button>
+      <button type="submit" id="wiz-submit" class="primary">开始任务</button>
     </div>
   </form>
+</dialog>
+
+<dialog id="preflight-dialog" aria-labelledby="pf-dialog-title">
+  <h3 id="pf-dialog-title">环境预检</h3>
+  <div id="pf-dialog-body"></div>
+  <div class="dialog-actions">
+    <button type="button" id="pf-dialog-ping">连通性测试</button>
+    <button type="button" id="pf-dialog-rerun">重新执行</button>
+    <button type="button" id="pf-dialog-close" class="primary">关闭</button>
+  </div>
 </dialog>
 
 <dialog id="rounds-dialog">
@@ -1039,11 +1070,11 @@ dialog .check-row { margin: 4px 0; font-size: 13px; }
 </dialog>
 
 <dialog id="archive-dialog">
-  <h3>归档并清空当前任务</h3>
-  <p class="mono-sm">当前任务的记录会移动到 .duet/archive/，随时可以在「历史」视图中只读回看。</p>
+  <h3>归档任务</h3>
+  <p class="mono-sm">归档后工作台会清空当前任务，记录可以在历史记录中只读回看。</p>
   <div class="dialog-actions">
     <button type="button" id="dlg-archive-cancel">取消</button>
-    <button type="button" id="dlg-archive-ok" class="primary">确认归档</button>
+    <button type="button" id="dlg-archive-ok" class="primary">归档任务</button>
   </div>
 </dialog>
 
@@ -1052,11 +1083,11 @@ dialog .check-row { margin: 4px 0; font-size: 13px; }
     <div class="lc-head">
       <div class="lc-head-left">
         <span id="lc-status-dot" class="lc-dot" data-state="idle"></span>
+        <span id="lc-title" class="lc-title">实施者实况</span>
         <div class="lc-role-tabs" role="tablist" aria-label="切换查看角色">
           <button type="button" class="lc-role-tab active" data-lc-role="implementer" aria-pressed="true">实施者</button>
           <button type="button" class="lc-role-tab" data-lc-role="verifier" aria-pressed="false">验证者</button>
         </div>
-        <span id="lc-title" class="lc-ro-pill">只读实况</span>
         <span id="lc-status-text" class="lc-status-txt">等待开始</span>
         <time id="lc-timer" class="lc-timer"></time>
       </div>
@@ -1071,43 +1102,29 @@ dialog .check-row { margin: 4px 0; font-size: 13px; }
       <span id="lc-count" class="lc-count"></span>
     </div>
     <div class="lc-viewport">
-      <div id="lc-body" class="lc-body" tabindex="0" aria-live="polite" aria-label="AI 实时只读回显内容"></div>
+      <div id="lc-body" class="lc-body" tabindex="0" aria-live="polite" aria-label="AI 实况回显内容"></div>
       <button type="button" id="lc-jump-bottom" class="lc-jump" hidden>↓ 回到最新</button>
     </div>
     <div class="lc-foot">
-      <span>只读实况窗口 · 实时同步 AI 回显（如需补充说明请使用工作台输入框）</span>
+      <span>如需补充说明，请使用工作台的输入框</span>
       <span>Esc 关闭</span>
     </div>
   </div>
 </dialog>
 
 <dialog id="roles-dialog" aria-labelledby="roles-dialog-title">
-  <h3 id="roles-dialog-title">调整角色 · Agent / 模型 / 思考等级</h3>
+  <h3 id="roles-dialog-title">调整角色</h3>
   <form id="roles-form" method="dialog">
     <div class="banner-row" style="margin-bottom:10px">
       <span id="rd-env-summary" class="mono-sm">正在读取本机 Agent 与模型…</span>
       <button type="button" id="btn-rd-redetect" class="sm">重新检测</button>
     </div>
     <div class="roles-grid">
-      <div class="role-card" data-role="implementer">
-        <div class="role-card-head"><strong>实施者</strong><span id="rd-impl-badge" class="mono-sm"></span></div>
-        <div class="form-row"><label for="rd-impl-cli">Agent (CLI)</label><select id="rd-impl-cli"></select></div>
-        <div class="form-row"><label for="rd-impl-model-sel">模型</label><select id="rd-impl-model-sel"></select>
-          <input id="rd-impl-model" type="text" placeholder="输入自定义模型 ID" hidden style="margin-top:6px">
-        </div>
-        <div class="form-row"><label for="rd-impl-effort">思考等级</label><select id="rd-impl-effort"></select></div>
-        <div id="rd-impl-hint" class="mono-sm role-hint"></div>
-      </div>
-      <div class="role-card" data-role="verifier">
-        <div class="role-card-head"><strong>验证者</strong><span id="rd-verify-badge" class="mono-sm"></span></div>
-        <div class="form-row"><label for="rd-verify-cli">Agent (CLI)</label><select id="rd-verify-cli"></select></div>
-        <div class="form-row"><label for="rd-verify-model-sel">模型</label><select id="rd-verify-model-sel"></select>
-          <input id="rd-verify-model" type="text" placeholder="输入自定义模型 ID" hidden style="margin-top:6px">
-        </div>
-        <div class="form-row"><label for="rd-verify-effort">思考等级</label><select id="rd-verify-effort"></select></div>
-        <div id="rd-verify-hint" class="mono-sm role-hint"></div>
-      </div>
+      <div id="rd-impl-slot"></div>
+      <div id="rd-verify-slot"></div>
     </div>
+    <div id="rd-perm-warn" class="event-note warning" hidden style="margin-top:8px"></div>
+    <div id="rd-same-cli-warn" class="event-note warning" hidden style="margin-top:6px"></div>
     <div id="rd-error" class="event-note error" role="alert" hidden style="margin-top:10px"></div>
     <div class="dialog-actions">
       <button type="button" id="rd-cancel">取消</button>
@@ -1124,7 +1141,7 @@ dialog .check-row { margin: 4px 0; font-size: 13px; }
 
 <dialog id="planner-dialog" aria-labelledby="planner-title">
   <h3 id="planner-title">配置项目分析模型</h3>
-  <p class="planner-copy">首次添加项目需要选择一个模型。以后打开已有目录时，它会分析项目进度，生成后续实施和验证计划。</p>
+  <p class="planner-copy">AI 分析是可选功能。不配置也能添加项目，并自动识别已有方案。配置后可按需分析项目进度并生成后续方案。</p>
   <form id="planner-form" method="dialog">
     <div class="form-row">
       <div class="banner-row"><label for="planner-cli">本机 AI 工具</label>
@@ -1149,6 +1166,10 @@ dialog .check-row { margin: 4px 0; font-size: 13px; }
   <h3 id="analysis-title">正在分析项目进度</h3>
   <p class="planner-copy" id="analysis-detail"></p>
   <progress aria-label="正在生成方案"></progress>
+  <div class="banner-row" style="margin-top:12px">
+    <span id="analysis-elapsed" class="mono-sm">已用时间 00:00</span>
+    <button type="button" id="analysis-cancel" class="sm">取消分析</button>
+  </div>
 </dialog>
 <dialog id="goal-dialog">
   <h3>AI 生成方案</h3>
@@ -1174,52 +1195,71 @@ dialog .check-row { margin: 4px 0; font-size: 13px; }
   </div>
 </dialog>
 <dialog id="new-project-dialog" aria-labelledby="new-project-title">
-  <h3 id="new-project-title">新建项目</h3>
+  <h3 id="new-project-title">添加项目</h3>
   <form id="new-project-form" method="dialog">
-    <div class="directory-modes" role="group" aria-label="项目目录">
-      <button type="button" id="np-mode-new" aria-pressed="true">新建目录</button>
-      <button type="button" id="np-mode-existing" aria-pressed="false" aria-haspopup="dialog">选择已有目录</button>
+    <div class="directory-modes" role="group" aria-label="添加方式">
+      <button type="button" id="np-mode-existing" aria-pressed="true">打开已有目录</button>
+      <button type="button" id="np-mode-new" aria-pressed="false">新建空目录</button>
     </div>
-    <div id="np-create-fields">
-      <div class="form-row"><label for="np-root">所在根目录</label><select id="np-root"></select></div>
-      <div class="form-row"><label for="np-name">项目目录名</label><input id="np-name" type="text" placeholder="例如 tandem-trial-cron" required></div>
+
+    <div id="np-existing-panel">
       <div class="form-row">
-        <label for="np-template">项目方案</label>
+        <label for="np-path-input">目录路径</label>
+        <div class="banner-inline">
+          <input id="np-path-input" type="text" placeholder="粘贴或输入目录路径，按 Enter">
+          <button type="button" id="np-browse" class="sm" hidden>浏览…</button>
+        </div>
+      </div>
+      <div id="np-resolve-box" class="project-location" hidden>
+        <div class="banner-row">
+          <strong id="np-resolve-name"></strong>
+          <span id="np-resolve-meta" class="mono-sm"></span>
+        </div>
+        <div id="np-resolve-path" class="mono-sm"></div>
+        <div id="np-resolve-note" class="mono-sm" style="margin-top:4px"></div>
+      </div>
+      <div class="form-row">
+        <label for="od-root">根目录浏览</label>
+        <select id="od-root"></select>
+      </div>
+      <div class="banner-row" style="margin-bottom:6px">
+        <span id="od-crumb" class="mono-sm" style="margin-top:0"></span>
+        <label class="check-row" style="margin:0;font-size:12px"><input type="checkbox" id="od-show-hidden"> 显示隐藏目录</label>
+      </div>
+      <div id="od-list" style="max-height:220px;overflow-y:auto;border:1px solid var(--border);border-radius:11px;padding:6px;background:var(--bg)"></div>
+    </div>
+
+    <div id="np-create-fields" hidden>
+      <div class="form-row"><label for="np-root">所在根目录</label><select id="np-root"></select></div>
+      <div class="form-row"><label for="np-name">项目目录名</label><input id="np-name" type="text" placeholder="例如 tandem-trial-cron"></div>
+      <div class="form-row">
+        <label for="np-template">内置方案模板</label>
         <select id="np-template">
-          <option value="auto">自动识别已有方案</option>
+          <option value="">不创建方案文件（空白目录）</option>
           <option value="cron-next">课题 cron-next（3 阶段，推荐试验）</option>
           <option value="multistage">空白多阶段方案</option>
           <option value="blank">空白单阶段方案</option>
         </select>
       </div>
+      <label class="check-row" id="np-git-row"><input id="np-git" type="checkbox" checked> 为新目录初始化 Git 并创建首次提交</label>
     </div>
-    <div class="project-location" id="np-existing-fields" hidden>
-      <div class="banner-row"><strong id="np-directory-name"></strong><button type="button" id="np-repick" class="sm">重新选择</button></div>
-      <div id="np-directory" class="mono-sm"></div>
-    </div>
-    <div class="form-row" id="np-goal-row" hidden>
+
+    <label class="check-row" id="np-ai-row" hidden style="margin-top:10px">
+      <input id="np-run-ai" type="checkbox">
+      <span id="np-ai-label"></span>
+      <span id="np-ai-plan-note" class="mono-sm" hidden></span>
+    </label>
+    <div class="form-row" id="np-goal-row" hidden style="margin-top:6px">
       <label for="np-goal">项目目标（可选）</label>
       <input type="text" id="np-goal" maxlength="3000" placeholder="已有项目可留空，新项目可输入一句话目标">
     </div>
-    <p id="np-auto-hint" class="planner-copy"></p>
-    <label class="check-row" id="np-git-row"><input id="np-git" type="checkbox" checked> 为新目录初始化 Git 并创建首次提交</label>
+    <p id="np-auto-hint" class="planner-copy" hidden></p>
     <div class="project-form-error" role="alert" id="np-error" hidden></div>
-    <div class="dialog-actions"><button type="button" id="np-cancel">取消</button><button type="submit" id="np-submit" class="primary">创建并打开</button></div>
+    <div class="dialog-actions">
+      <button type="button" id="np-cancel">取消</button>
+      <button type="submit" id="np-submit" class="primary">打开此目录</button>
+    </div>
   </form>
-</dialog>
-
-<dialog id="open-dir-dialog" aria-labelledby="od-title">
-  <h3 id="od-title">打开已有目录</h3>
-  <p class="planner-copy" id="od-ai-hint" hidden></p>
-  <div class="form-row"><label for="od-root">根目录</label><select id="od-root"></select></div>
-  <div id="od-crumb" class="mono-sm" style="margin-bottom:8px"></div>
-  <div id="od-list" style="max-height:260px;overflow-y:auto;border:1px solid var(--border);border-radius:11px;padding:6px;background:var(--bg)"></div>
-  <div class="planner-info">找不到目录？可在「设置 → 全局设置」中添加项目根目录。</div>
-  <div class="project-form-error" id="od-error" role="alert" hidden></div>
-  <div class="dialog-actions">
-    <button type="button" id="od-cancel">取消</button>
-    <button type="button" id="od-open-cur" class="primary">打开当前目录</button>
-  </div>
 </dialog>
 
 <dialog id="plan-name-dialog">
@@ -1253,7 +1293,16 @@ dialog .check-row { margin: 4px 0; font-size: 13px; }
   "use strict";
   const TOKEN = (document.querySelector('meta[name="duet-token"]') || {}).content || "";
   const DEFAULT_PID = (document.querySelector('meta[name="duet-default-pid"]') || {}).content || "";
+  const UI_VERSION = (document.querySelector('meta[name="duet-ui-version"]') || {}).content || "";
   const $ = (id) => document.getElementById(id);
+
+  function isSubmitKey(e, opts) {
+    if (!e || e.isComposing || e.keyCode === 229 || e.key === "Process") return false;
+    if (e.key !== "Enter") return false;
+    return opts && opts.multiline
+      ? Boolean(e.metaKey || e.ctrlKey)
+      : (!e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey);
+  }
 
   function el(tag, attrs, ...children) {
     const node = document.createElement(tag);
@@ -1455,8 +1504,29 @@ dialog .check-row { margin: 4px 0; font-size: 13px; }
     t.textContent = msg;
     t.classList.add("show");
     clearTimeout(toast._t);
-    toast._t = setTimeout(() => t.classList.remove("show"), 2600);
+    toast._t = setTimeout(() => t.classList.remove("show"), 3200);
   }
+
+  function notifyError(err, opts) {
+    const msg = (err && typeof err === "object" && err.message) ? String(err.message) : String(err || "操作失败");
+    const near = opts && opts.near;
+    const target = typeof near === "string" ? $(near) : near;
+    if (target) {
+      target.textContent = msg;
+      target.hidden = false;
+      return;
+    }
+    const banner = $("error-banner"), msgEl = $("error-banner-msg");
+    if (banner && msgEl) {
+      msgEl.textContent = msg;
+      banner.hidden = false;
+    }
+  }
+  function clearErrorBanner() {
+    const banner = $("error-banner");
+    if (banner) banner.hidden = true;
+  }
+  if ($("error-banner-close")) $("error-banner-close").addEventListener("click", clearErrorBanner);
 
   async function api(method, url, body) {
     const opts = { method, headers: { "X-Duet-Token": TOKEN } };
@@ -1469,6 +1539,7 @@ dialog .check-row { margin: 4px 0; font-size: 13px; }
     if (!r.ok) {
       const err = new Error(data.error || ("请求失败 (" + r.status + ")"));
       err.status = r.status;
+      err.detail = data.detail || "";
       throw err;
     }
     return data;
@@ -1546,7 +1617,7 @@ dialog .check-row { margin: 4px 0; font-size: 13px; }
   };
 
   const Duet = window.Duet = window.Tandem = {
-    TOKEN, DEFAULT_PID, $, el, setMarkdown, toast, api, confirmModal,
+    TOKEN, DEFAULT_PID, UI_VERSION, $, el, setMarkdown, toast, notifyError, clearErrorBanner, api, confirmModal, isSubmitKey,
     showConnBanner, hideConnBanner, setNavOpen,
     fmtK, fmtHit, fmtClock, fmtDur, fmtHistId,
     CN: { implementer: "实施者", verifier: "验证者" },
@@ -1566,6 +1637,7 @@ dialog .check-row { margin: 4px 0; font-size: 13px; }
 <script src="/ui/monitor.js"></script>
 <script src="/ui/live-console.js"></script>
 <script src="/ui/plan-progress.js"></script>
+<script src="/ui/role-editor.js"></script>
 <script src="/ui/run.js"></script>
 <script src="/ui/help.js"></script>
 <script src="/ui/views.js"></script>

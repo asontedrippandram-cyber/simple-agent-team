@@ -616,11 +616,11 @@ console.log('B19_OK');
         self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
         self.assertIn("B19_OK", r1.stdout)
 
-        # B23: parseCliArgs / formatCliArgs
-        views_src = (ROOT / "ui" / "views.js").read_text(encoding="utf-8")
-        p_start = views_src.index("function parseCliArgs(")
-        p_end = views_src.index("function wizardRolePayload(")
-        js_b23 = views_src[p_start:p_end] + """
+        # B23: parseCliArgs / formatCliArgs (moved into ui/role-editor.js in Stage 2-C)
+        re_src = (ROOT / "ui" / "role-editor.js").read_text(encoding="utf-8")
+        p_start = re_src.index("function parseCliArgs(")
+        p_end = re_src.index("function parseEnvText(")
+        js_b23 = re_src[p_start:p_end] + """
 const args = ['-c', 'key="a b"', '--flag', 'hello world'];
 const formatted = formatCliArgs(args);
 const parsed = parseCliArgs(formatted);
@@ -946,8 +946,8 @@ console.log('NOTICES_UX_OK');
         self.assertEqual(c_cmd[c_cmd.index("--effort") + 1], "high")
 
         x_cmd, _, _ = Codex("verifier", {"bin": str(FAKE_CODEX), "model": "gpt-6.3-astra", "effort": "xhigh", "args": []}, wd, dd, 30).command("sid-1", "p")
-        self.assertIn("--effort", x_cmd)
-        self.assertEqual(x_cmd[x_cmd.index("--effort") + 1], "xhigh")
+        self.assertIn("-c", x_cmd)
+        self.assertIn('model_reasoning_effort="xhigh"', x_cmd)
 
         fake_agy = self.base / "fake-agy-eff"
         fake_agy.write_text("#!/bin/sh\necho '{}'\n", encoding="utf-8")
@@ -959,7 +959,7 @@ console.log('NOTICES_UX_OK');
         o_cmd, _, _ = OpenCode("implementer", {"bin": str(fake_agy), "model": "ds/deepseek-v4-pro", "effort": "high", "args": []}, wd, dd, 30).command(None, "p")
         self.assertIn("ds/deepseek-v4-pro#high", o_cmd)
         o_cmd2, _, _ = OpenCode("implementer", {"bin": str(fake_agy), "model": "ds/deepseek-v4-pro#low", "effort": "high", "args": []}, wd, dd, 30).command(None, "p")
-        self.assertIn("ds/deepseek-v4-pro#low", o_cmd2)
+        self.assertIn("ds/deepseek-v4-pro#high", o_cmd2)
 
         g_cmd, _, _ = Gemini("implementer", {"bin": str(fake_agy), "model": "gemini-2.5-pro", "effort": "high", "args": []}, wd, dd, 30).command(None, "p")
         self.assertNotIn("--effort", g_cmd)
@@ -1098,10 +1098,10 @@ console.log('NOTICES_UX_OK');
         r2_ver_in = (proj_wd / ".duet" / "rounds" / "R02-verifier.in.md").read_text(encoding="utf-8")
         self.assertIn("角色交接上下文", r2_impl_in)
         self.assertIn("角色交接上下文", r2_ver_in)
-        # Verify --effort was actually passed to codex & claude in raw logs
+        # Verify effort was actually passed to codex (-c model_reasoning_effort) & claude (--effort) in raw logs
         raw_impl = (proj_wd / ".duet" / "raw" / "implementer.jsonl").read_text(encoding="utf-8")
         raw_ver = (proj_wd / ".duet" / "raw" / "verifier.jsonl").read_text(encoding="utf-8")
-        self.assertIn("--effort xhigh", raw_impl)
+        self.assertIn('model_reasoning_effort="xhigh"', raw_impl)
         self.assertIn("--effort high", raw_ver)
 
         # 3. read_blocked_info: both structured ### 需要人类决策 and legacy noisy report with [WORKSPACE-HEALTH-HANDOFF]

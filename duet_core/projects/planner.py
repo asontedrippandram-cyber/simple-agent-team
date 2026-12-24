@@ -16,7 +16,7 @@ from ..common import Cancelled, DuetError
 from ..locking import RunLock
 from .discovery import discover
 from .planner_tools import create_planner
-from .store import StoreError, planning_record, record_ai_plan
+from .store import StoreError, load_settings, planning_record, record_ai_plan
 
 _SKIP = {
     "node_modules", "vendor", "target", "out", "build", "dist", "coverage", "__pycache__", "venv",
@@ -297,38 +297,70 @@ def _save(wd: Path, text: str, previous: dict) -> str:
     raise StoreError(409, "无法创建独立 AI 方案，请检查项目的 plans 目录")
 
 
+def _stderr_tail(raw_path: str | Path | None, fallback: str = "") -> str:
+    txt = ""
+    if raw_path:
+        try:
+            content = Path(raw_path).read_text(encoding="utf-8", errors="replace")
+            idx = content.rfind("[stderr]\n")
+            if idx >= 0:
+                txt = content[idx + len("[stderr]\n") :]
+        except OSError:
+            pass
+    if not txt.strip() and fallback:
+        txt = str(fallback)
+    lines = [ln for ln in txt.splitlines() if ln.strip()][-20:]
+    cleaned = _clean("\n".join(lines)).strip()
+    return cleaned[-600:]
+
+
 class ProjectPlanner:
-    """At most one analysis per project. Shutdown cancels a pending CLI invocation."""
+    """At most one analysis per project. Supports per-run cancellation independently of shutdown."""
 
     def __init__(self, wd: Path):
         self.wd = wd
         self.lock = threading.Lock()
         self.agent = None
         self.closed = threading.Event()
+        self._cancel_event: threading.Event | None = None
+
+    def cancel(self) -> bool:
+        ev = self._cancel_event
+        agent = self.agent
+        if ev is not None:
+            ev.set()
+        if agent is not None:
+            agent.cancel()
+        return ev is not None or agent is not None
 
     def close(self):
         self.closed.set()
-        agent = self.agent
-        if agent:
-            agent.cancel()
+        self.cancel()
 
-    def generate(self, config: dict, goal: str = "", force: bool = False) -> dict:
+    def generate(self, config: dict, goal: str = "", force: bool = False, timeout_sec: int | None = None) -> dict:
         if (self.wd / ".duet").is_symlink() or (self.wd / "plans").is_symlink():
             raise StoreError(400, "项目的 .duet 或 plans 是符号链接，无法安全保存方案")
         if not self.lock.acquire(blocking=False):
             raise StoreError(409, "该项目正在分析中")
+        cancel_ev = threading.Event()
+        self._cancel_event = cancel_ev
         try:
             if self.closed.is_set():
                 raise StoreError(409, "项目已关闭")
             with RunLock(self.wd / ".duet", "planner"):
-                return self._generate(config, goal, force)
-        except (Cancelled, DuetError, OSError) as e:
+                return self._generate(config, goal, force, cancel_ev, timeout_sec)
+        except Cancelled:
+            if self.closed.is_set():
+                raise StoreError(409, "项目已关闭") from None
+            return {"status": "cancelled"}
+        except (DuetError, OSError) as e:
             raise StoreError(409, f"无法完成项目分析，{str(e) or '已取消'}") from e
         finally:
             self.agent = None
+            self._cancel_event = None
             self.lock.release()
 
-    def _generate(self, config, goal, force):
+    def _generate(self, config, goal, force, cancel_ev: threading.Event, timeout_sec: int | None = None):
         wd = self.wd
         previous = planning_record(wd)
         name = previous.get("name")
@@ -344,18 +376,32 @@ class ProjectPlanner:
         context["goal"] = _clean(goal.strip()[:3000])
         if intact:
             context["previous_plan"] = _excerpt(wd / name, 5000)
+        raw_timeout = timeout_sec if timeout_sec is not None else load_settings().get("planner_timeout_sec", 600)
+        try:
+            timeout = max(1, int(raw_timeout))
+        except (TypeError, ValueError):
+            timeout = 600
         with tempfile.TemporaryDirectory(prefix="tandem-analysis-") as td:
             temp = Path(td)
             (temp / "raw").mkdir()
             cli = config["cli"]
-            self.agent = create_planner(cli, config["model"], temp)
+            self.agent = create_planner(cli, config["model"], temp, timeout=timeout)
             prompt = _prompt(context, via_argv=cli in {"agy", "opencode", "gemini", "zcode"})
-            result = self.agent.run(prompt, None, stop_event=self.closed)
+            result = self.agent.run(prompt, None, stop_event=cancel_ev)
+            err_detail = _stderr_tail(result.get("raw"), result.get("error") or "") if result.get("error") else ""
+        if cancel_ev.is_set() or self.closed.is_set():
+            raise Cancelled()
         if result["error"]:
-            raise StoreError(502, f"{cli} 分析失败，请检查模型 ID、登录状态和连接后重试。")
+            err_msg = str(result["error"])
+            if "超时" in err_msg:
+                dur = f"{max(1, round(timeout / 60))} 分钟" if timeout >= 60 else f"{timeout} 秒"
+                raise StoreError(504, f"分析超时（{dur}），可重试或更换模型", detail=err_detail)
+            last_line = err_detail.splitlines()[-1].strip() if err_detail else ""
+            msg = f"{cli} 分析失败：{last_line[:160]}" if last_line else f"{cli} 分析失败，请检查模型设置和登录状态后重试。"
+            raise StoreError(502, msg, detail=err_detail)
         text, progress = render_plan(result["text"])
-        if self.closed.is_set():
-            raise Cancelled
+        if cancel_ev.is_set() or self.closed.is_set():
+            raise Cancelled()
         name = _save(wd, text, previous)
         record = {"name": name, "hash": _hash(text.encode("utf-8")), "signature": signature, "progress": progress, **config}
         record_ai_plan(wd, record)

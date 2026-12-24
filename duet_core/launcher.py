@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import re
 import shutil
@@ -20,6 +21,54 @@ from .adapters import _kill_proc_group
 from .common import TOOL_DIR, search_path
 
 HOST = "127.0.0.1"
+
+
+ACTIVE_STATUSES = ("running", "waiting", "blocked")
+
+
+def _console_active_projects(conn: HTTPConnection, token: bytes) -> list[dict]:
+    try:
+        conn.request("GET", "/api/projects", headers={"X-Duet-Token": token.decode("ascii")})
+        resp = conn.getresponse()
+        raw = resp.read()
+        if resp.status != 200:
+            return []
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+        items = data.get("projects") if isinstance(data, dict) else []
+        if not isinstance(items, list):
+            return []
+        return [
+            p for p in items
+            if isinstance(p, dict) and (p.get("running") or p.get("status") in ACTIVE_STATUSES)
+        ]
+    except (HTTPException, OSError, ValueError):
+        return []
+
+
+def _format_active_projects(active: list[dict]) -> str:
+    cn = {"running": "运行中", "waiting": "等待确认", "blocked": "等待回复"}
+    return "\n".join(
+        f"  - {p.get('name') or p.get('path') or p.get('id')}（{cn.get(p.get('status'), p.get('status') or '运行中')}）"
+        for p in active
+    )
+
+
+def inspect_console(port: int) -> tuple[bool, list[dict]]:
+    """探测同实例 Tandem 是否运行，并返回当前处于运行/等待/受阻状态的项目列表。"""
+    with closing(HTTPConnection(HOST, port, timeout=2)) as conn:
+        try:
+            conn.connect()
+        except ConnectionRefusedError:
+            return False, []
+        conn.request("GET", "/")
+        response = conn.getresponse()
+        if response.status != 200 or response.getheader("X-Tandem-Home") != home_instance_id():
+            raise SystemExit(f"端口 {port} 已被其他服务占用，未执行操作。")
+        page = response.read()
+        token = re.search(rb'<meta name="duet-token" content="([0-9a-f]+)"', page)
+        if not token:
+            return True, []
+        return True, _console_active_projects(conn, token[1])
 
 
 def check_console(port: int, *, shutdown: bool = False) -> bool:
@@ -100,19 +149,52 @@ def start(port: int) -> None:
         stop(port)
     _spawn_console(port)
     url = f"http://{HOST}:{port}/#/projects"
-    print(f"Tandem 已在运行，访问 {url}", flush=True)
+    print(f"已启动，访问 {url}", flush=True)
+    _open_url(url)
+
+
+def restart(port: int) -> None:
+    running, active = inspect_console(port)
+    if running:
+        if active:
+            print("检测到以下运行中的任务：", flush=True)
+            print(_format_active_projects(active), flush=True)
+            if not sys.stdin.isatty():
+                raise SystemExit("存在运行中的任务且标准输入不是交互终端，已拒绝重启。请在交互终端运行或先停止任务。")
+            try:
+                ans = input("重启服务会停止上述任务，输入 y 确认继续，其他任意输入取消：")
+            except EOFError:
+                raise SystemExit("已取消重启。") from None
+            if ans.strip().lower() != "y":
+                print("已取消重启。", flush=True)
+                return
+        stop(port, list_active=False)
+    _spawn_console(port)
+    url = f"http://{HOST}:{port}/#/projects"
+    print(f"已启动，访问 {url}", flush=True)
     _open_url(url)
 
 
 def ensure(port: int) -> None:
     """复用已有同实例 Tandem 服务，不存在时再启动；被其他服务占用时拒绝操作。"""
+    url = f"http://{HOST}:{port}/#/projects"
     if not check_console(port):
         _spawn_console(port)
-    url = f"http://{HOST}:{port}/#/projects"
+        print(f"已启动，访问 {url}", flush=True)
+    else:
+        print(f"Tandem 已在运行，访问 {url}", flush=True)
     _open_url(url)
 
 
-def stop(port: int) -> None:
+def stop(port: int, *, list_active: bool = True) -> None:
+    if list_active:
+        running, active = inspect_console(port)
+        if not running:
+            print("Tandem 服务未运行。")
+            return
+        if active:
+            print("即将停止以下运行中的任务：", flush=True)
+            print(_format_active_projects(active), flush=True)
     if not check_console(port, shutdown=True):
         print("Tandem 服务未运行。")
         return
@@ -134,7 +216,7 @@ def main() -> None:
     # 连续双击时串行执行，不保留 PID 或临时锁文件。
     with open(__file__, "rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        {"start": start, "stop": stop, "ensure": ensure}[sys.argv[1]](int(port))
+        {"start": start, "stop": stop, "ensure": ensure, "restart": restart}[sys.argv[1]](int(port))
 
 
 if __name__ == "__main__":

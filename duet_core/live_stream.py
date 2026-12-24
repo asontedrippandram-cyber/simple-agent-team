@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import queue
 import re
+import shlex
 import threading
 import time
 from pathlib import Path
@@ -22,6 +23,31 @@ def _clip(text, limit: int = MAX_ITEM_TEXT) -> str:
     if len(s) <= limit:
         return s
     return s[:limit] + f"\n…（输出较长，已截断，原始共 {len(s)} 字符）"
+
+
+def _merge_delta_clipped(entry: dict, delta: str, limit: int = MAX_ITEM_TEXT) -> None:
+    """Append delta cleanly without re-clipping a previous truncation suffix."""
+    d = str(delta or "")
+    if not d:
+        return
+    raw_len = int(entry.get("_raw_len") or len(entry.get("text") or ""))
+    prefix = entry.get("_prefix")
+    if prefix is None:
+        cur = str(entry.get("text") or "")
+        prefix = cur[:limit]
+    new_raw_len = raw_len + len(d)
+    if len(prefix) < limit:
+        prefix = (prefix + d)[:limit]
+    entry["_prefix"] = prefix
+    entry["_raw_len"] = new_raw_len
+    if new_raw_len > limit:
+        entry["text"] = prefix + f"\n…（输出较长，已截断，原始共 {new_raw_len} 字符）"
+    else:
+        entry["text"] = prefix
+
+
+def _public_item(rec: dict) -> dict:
+    return {k: v for k, v in rec.items() if not k.startswith("_")}
 
 
 def _fmt_params(params) -> str:
@@ -277,7 +303,8 @@ def normalize_event(cli: str, ev: dict) -> list[dict]:
             else:
                 out.append({"kind": "tool_start", "id": tid, "title": name, "detail": det, "text": _fmt_params(inp)})
         elif t == "step_finish" or pt == "step-finish":
-            out.append({"kind": "result", "text": ""})
+            # OpenCode emits step_finish after every intermediate tool step; end_turn provides the real final result.
+            return out
         elif t == "error":
             out.append({"kind": "error", "text": _clip(ev.get("error") or ev.get("message") or ev)})
         return out
@@ -318,9 +345,22 @@ def normalize_event(cli: str, ev: dict) -> list[dict]:
 
 
 def _detect_cli_from_header(header_line: str) -> str:
-    low = header_line.lower()
+    # Only inspect argv[0] after "$ " so flags like "--model anthropic/claude" never misclassify the CLI.
+    _, sep, cmd_part = header_line.partition("$ ")
+    target = cmd_part.strip() if sep else header_line.strip()
+    if not target:
+        return ""
+    try:
+        tokens = shlex.split(target)
+    except ValueError:
+        tokens = target.split()
+    if not tokens:
+        return ""
+    exe = Path(tokens[0]).name.lower()
+    if exe.endswith((".exe", ".sh", ".py", ".cmd", ".bat")):
+        exe = exe.rsplit(".", 1)[0]
     for cli in ("agy", "claude", "codex", "opencode", "gemini"):
-        if re.search(rf"(?:^|[/\s]){cli}(?:\s|$)", low):
+        if exe == cli or exe.endswith(f"-{cli}") or exe.endswith(f"_{cli}"):
             return cli
     return ""
 
@@ -351,10 +391,13 @@ def replay_raw_log_items(dd: Path, role: str, fallback_cli: str = "") -> list[di
     lines = block.splitlines()
     cli = fallback_cli
     items: list[dict] = []
+    seq = 0
     in_stderr = False
     stderr_buf: list[str] = []
 
     def push(item: dict) -> None:
+        nonlocal seq
+        seq += 1
         # 合并同 id 连续 delta，避免回放包含上千个零碎 token
         if (
             item.get("kind") in ("text_delta", "thinking_delta")
@@ -362,9 +405,11 @@ def replay_raw_log_items(dd: Path, role: str, fallback_cli: str = "") -> list[di
             and items[-1].get("kind") == item.get("kind")
             and items[-1].get("id") == item.get("id")
         ):
-            items[-1]["text"] = _clip(items[-1].get("text", "") + item.get("text", ""))
+            _merge_delta_clipped(items[-1], item.get("text", ""))
+            items[-1]["seq"] = seq
             return
-        items.append(item)
+        rec = {"seq": seq, **item}
+        items.append(rec)
         if len(items) > MAX_BUFFER_ITEMS:
             del items[0]
 
@@ -396,7 +441,7 @@ def replay_raw_log_items(dd: Path, role: str, fallback_cli: str = "") -> list[di
 
     if stderr_buf:
         push({"kind": "stderr", "text": _clip("\n".join(stderr_buf), 8000)})
-    return items
+    return [_public_item(x) for x in items]
 
 
 class LiveStreamBroker:
@@ -482,7 +527,7 @@ class LiveStreamBroker:
             and buf[-1].get("kind") == rec.get("kind")
             and buf[-1].get("id") == rec.get("id")
         ):
-            buf[-1]["text"] = _clip(buf[-1].get("text", "") + rec.get("text", ""))
+            _merge_delta_clipped(buf[-1], rec.get("text", ""))
             buf[-1]["seq"] = rec["seq"]
             buf[-1]["ts"] = rec["ts"]
             return
@@ -506,7 +551,7 @@ class LiveStreamBroker:
         with self._lock:
             st = self._roles[role]
             st["subs"].add(q)
-            return dict(st["meta"]), [dict(x) for x in st["items"]], q
+            return dict(st["meta"]), [_public_item(x) for x in st["items"]], q
 
     def unsubscribe(self, role: str, q: queue.Queue) -> None:
         with self._lock:
@@ -518,7 +563,13 @@ class LiveStreamBroker:
         with self._lock:
             for st in self._roles.values():
                 for q in list(st["subs"]):
-                    try:
-                        q.put_nowait(None)
-                    except queue.Full:
-                        pass
+                    while True:
+                        try:
+                            q.put_nowait(None)
+                            break
+                        except queue.Full:
+                            try:
+                                q.get_nowait()
+                            except queue.Empty:
+                                break
+                st["subs"].clear()

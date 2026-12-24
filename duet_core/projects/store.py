@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 from ..adapters import ADAPTERS
-from ..common import TOOL_DIR
+from ..common import TOOL_DIR, safe_exists, safe_is_dir
 from ..gitops import exclude_from_git
 from ..locking import read_lock
 from .planner_tools import CONFIGURED_MODEL, PLANNER_TOOLS, planner_command
@@ -43,9 +43,9 @@ _store_lock = threading.RLock()
 
 
 class StoreError(Exception):
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, detail: str = ""):
         super().__init__(message)
-        self.status, self.message = status, message
+        self.status, self.message, self.detail = status, message, detail
 
 
 def duet_home() -> Path:
@@ -74,6 +74,7 @@ def load_settings() -> dict:
             "default_impl": "claude",
             "default_verify": "codex",
             "planner": None,
+            "planner_timeout_sec": 600,
             "notifications": True,
             "recent_models": {},
             "model_options": {},
@@ -117,7 +118,16 @@ def save_settings(body: dict) -> dict:
             roots = body["roots"]
             if not isinstance(roots, list) or not roots or not all(isinstance(r, str) and r.strip() for r in roots):
                 raise StoreError(400, "项目根目录列表必须为非空字符串数组")
-            cur["roots"] = [str(Path(r.strip()).expanduser().resolve()) for r in roots]
+            resolved_roots: list[str] = []
+            for r in roots:
+                rp = Path(r.strip()).expanduser().resolve()
+                reason = _protected_root_reason(rp)
+                if reason:
+                    raise StoreError(400, f"不允许将受保护目录加入允许的项目根目录：{rp}（{reason}）")
+                s = str(rp)
+                if s not in resolved_roots:
+                    resolved_roots.append(s)
+            cur["roots"] = resolved_roots
         for k in ("default_impl", "default_verify"):
             if k in body:
                 if body[k] not in ADAPTERS:
@@ -125,6 +135,11 @@ def save_settings(body: dict) -> dict:
                 cur[k] = body[k]
         if "planner" in body:
             cur["planner"] = validate_planner(body["planner"])
+        if "planner_timeout_sec" in body:
+            val = body["planner_timeout_sec"]
+            if isinstance(val, bool) or not isinstance(val, int) or not (60 <= val <= 3600):
+                raise StoreError(400, "AI 分析超时（秒）必须为 60~3600 的整数")
+            cur["planner_timeout_sec"] = val
         if "notifications" in body:
             cur["notifications"] = bool(body["notifications"])
         if "model_options" in body:
@@ -248,8 +263,10 @@ def _trash_project(path: Path, pid: str, directory_id: str, others: list[Path]) 
             or not directory_id or project_directory_id(path) != directory_id):
         raise StoreError(409, "工程目录已变更，请刷新页面后重新确认。")
     roots = allowed_roots()
-    protected = [*roots, Path.home().resolve(), TOOL_DIR.resolve(), duet_home()]
+    home = Path.home().resolve()
+    protected = [*roots, home, TOOL_DIR.resolve(), duet_home()]
     if (not is_under_roots(path, roots) or path.is_mount()
+            or (path.parent == home and path.name in _SENSITIVE_HOME_DIRS)
             or any(path == p or path in p.parents for p in protected)):
         raise StoreError(403, "该目录受保护或超出允许的项目范围，只能从列表移除。")
     if any(path == p or path in p.parents for p in others):
@@ -342,15 +359,17 @@ def _git_err(e: Exception) -> StoreError:
 
 
 def git_init_repo(workdir: Path) -> dict:
+    workdir = workdir.resolve()
     try:
-        if not is_git_repo(workdir):
+        # 仅当当前目录自身已有 .git 时复用；位于父仓库子目录时新建独立仓库，避免越界提交父仓库
+        if not safe_exists(workdir / ".git"):
             subprocess.run(["git", "init", "-q"], cwd=workdir, check=True, capture_output=True, text=True, timeout=10)
         exclude_from_git(workdir)
         if not any(p.name not in (".git", ".duet") for p in workdir.iterdir()):
             (workdir / ".gitkeep").write_text("", encoding="utf-8")
-        subprocess.run(["git", "add", "-A"], cwd=workdir, check=True, capture_output=True, text=True, timeout=10)
+        subprocess.run(["git", "add", "-A", "--", "."], cwd=workdir, check=True, capture_output=True, text=True, timeout=10)
         subprocess.run(
-            ["git", "rm", "-rf", "--cached", "--ignore-unmatch", ".duet"],
+            ["git", "rm", "-rf", "--cached", "--ignore-unmatch", "--", ".duet", ":(glob)**/.duet/**"],
             cwd=workdir,
             capture_output=True,
             text=True,
@@ -385,25 +404,41 @@ def _git_commit(workdir: Path, message: str) -> tuple[bool, str]:
 
 
 def git_quick_commit(workdir: Path, message: str = "checkpoint before duet") -> dict:
-    """任务开始前的检查点提交。
+    """任务开始前的检查点提交（仅限当前项目目录，不越界提交父仓或兄弟项目）。
 
     已暂存的改动先单独成一个提交（保留用户的拆分意图与提交者身份），其余改动再作为检查点提交；
-    两步都不会留下未提交的内容。
+    始终剔除任意层级的 .duet 目录。
     """
+    workdir = workdir.resolve()
     if not is_git_repo(workdir):
         raise StoreError(400, "当前目录不是 git 仓库")
     exclude_from_git(workdir)
     commits, details = 0, []
     try:
+        top_r = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"], cwd=workdir, capture_output=True, text=True, timeout=10
+        )
+        toplevel = Path(top_r.stdout.strip()).resolve() if top_r.returncode == 0 and top_r.stdout.strip() else workdir
+        in_subdir = toplevel != workdir
+        if in_subdir:
+            outside = subprocess.run(
+                ["git", "diff", "--cached", "--name-only", "--", ":(top)", ":(exclude)."],
+                cwd=workdir,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            ).stdout.strip()
+            if outside:
+                raise StoreError(409, "父级 Git 仓库的其他目录存在已暂存改动，为避免误提交请先手动处理暂存区")
         subprocess.run(
-            ["git", "rm", "-rf", "--cached", "--ignore-unmatch", ".duet"],
+            ["git", "rm", "-rf", "--cached", "--ignore-unmatch", "--", ".duet", ":(glob)**/.duet/**"],
             cwd=workdir,
             capture_output=True,
             text=True,
             timeout=10,
         )
         staged = subprocess.run(
-            ["git", "diff", "--cached", "--quiet"], cwd=workdir, capture_output=True, text=True, timeout=10
+            ["git", "diff", "--cached", "--quiet", "--", "."], cwd=workdir, capture_output=True, text=True, timeout=10
         )
         if staged.returncode != 0:
             ok, detail = _git_commit(workdir, "checkpoint: staged changes before duet")
@@ -412,28 +447,145 @@ def git_quick_commit(workdir: Path, message: str = "checkpoint before duet") -> 
             elif "nothing to commit" not in detail.lower():
                 details.append(detail)
         dirty = subprocess.run(
-            ["git", "status", "--porcelain"], cwd=workdir, capture_output=True, text=True, timeout=10
+            ["git", "status", "--porcelain", "--", "."], cwd=workdir, capture_output=True, text=True, timeout=10
         ).stdout.strip()
         if dirty:
-            subprocess.run(["git", "add", "-A"], cwd=workdir, check=True, capture_output=True, text=True, timeout=10)
+            subprocess.run(["git", "add", "-A", "--", "."], cwd=workdir, check=True, capture_output=True, text=True, timeout=10)
             subprocess.run(
-                ["git", "rm", "-rf", "--cached", "--ignore-unmatch", ".duet"],
+                ["git", "rm", "-rf", "--cached", "--ignore-unmatch", "--", ".duet", ":(glob)**/.duet/**"],
                 cwd=workdir,
                 capture_output=True,
                 text=True,
                 timeout=10,
             )
-            ok, detail = _git_commit(workdir, message)
-            if ok:
-                commits += 1
-            elif "nothing to commit" not in detail.lower():
-                details.append(detail)
+            still_staged = subprocess.run(
+                ["git", "diff", "--cached", "--quiet", "--", "."], cwd=workdir, capture_output=True, text=True, timeout=10
+            )
+            if still_staged.returncode != 0:
+                ok, detail = _git_commit(workdir, message)
+                if ok:
+                    commits += 1
+                elif "nothing to commit" not in detail.lower():
+                    details.append(detail)
+    except StoreError:
+        raise
     except (OSError, subprocess.SubprocessError) as e:
         raise _git_err(e) from e
     return {"ok": True, "committed": commits > 0, "commits": commits, "detail": "\n".join(details)}
 
 
-def list_dirs(root_arg: str = "", rel: str = "") -> dict:
+_SENSITIVE_HOME_DIRS = frozenset(
+    {".ssh", ".gnupg", ".aws", ".kube", ".config", "Library", "Desktop", "Documents", "Downloads", "Applications", "Pictures", "Movies", "Music"}
+)
+
+
+def _protected_root_reason(path: Path) -> str:
+    p = path.resolve()
+    if p == Path("/") or p.parent == p or (p.is_mount() and p.parent == p):
+        return "系统根目录受保护"
+    home = Path.home().resolve()
+    if p == home or p == home.parent:
+        return "用户主目录及上层目录受保护"
+    tool_dir = TOOL_DIR.resolve()
+    if p == tool_dir or tool_dir in p.parents:
+        return "Tandem 工具目录受保护"
+    data_dir = duet_home()
+    if p == data_dir or data_dir in p.parents:
+        return "Tandem 数据目录受保护"
+    return ""
+
+
+def _protected_reason(path: Path) -> str:
+    p = path.resolve()
+    root_reason = _protected_root_reason(p)
+    if root_reason:
+        return f"{root_reason}，不能作为项目打开"
+    home = Path.home().resolve()
+    if p.parent == home and p.name in _SENSITIVE_HOME_DIRS:
+        return "该系统/敏感主目录子目录受保护，请选择具体的项目目录"
+    for entry in load_projects():
+        rp = Path(entry["path"]).resolve()
+        if rp != p and p in rp.parents:
+            return "该目录包含其他已登记的项目，请选择具体的子目录"
+    return ""
+
+
+def resolve_dir(raw_path: str) -> dict:
+    raw = str(raw_path or "").strip()
+    if not raw:
+        raise StoreError(400, "请输入目录路径")
+    try:
+        p = Path(raw).expanduser().resolve()
+    except OSError as e:
+        raise StoreError(403, f"无法访问路径：{e}") from e
+    exists = safe_exists(p)
+    is_dir = safe_is_dir(p)
+    roots = allowed_roots()
+    under = is_under_roots(p, roots)
+    parent = p.parent
+    suggested_root = str(p) if (parent == p or _protected_root_reason(parent)) else str(parent)
+    prot_reason = _protected_reason(p)
+    protected = bool(prot_reason)
+    has_plan = False
+    plan_name = ""
+    git = False
+    if is_dir and not protected:
+        git = is_git_repo(p)
+        try:
+            from .plans import list_plans
+
+            info = list_plans(p)
+            plans = info.get("plans") or []
+            has_plan = bool(plans)
+            plan_name = str(info.get("default_plan") or (plans[0]["name"] if plans else ""))
+        except (StoreError, OSError):
+            pass
+    return {
+        "path": str(p),
+        "exists": exists,
+        "is_dir": is_dir,
+        "under_roots": under,
+        "suggested_root": suggested_root,
+        "is_git": git,
+        "has_plan": has_plan,
+        "plan_name": plan_name,
+        "protected": protected,
+        "protected_reason": prot_reason,
+    }
+
+
+def picker_available() -> bool:
+    if sys.platform == "darwin":
+        return bool(shutil.which("osascript"))
+    if sys.platform.startswith("linux"):
+        return bool(shutil.which("zenity"))
+    return False
+
+
+def pick_directory() -> dict:
+    if sys.platform == "darwin" and shutil.which("osascript"):
+        cmd = ["osascript", "-e", 'POSIX path of (choose folder with prompt "选择项目目录")']
+    elif sys.platform.startswith("linux") and shutil.which("zenity"):
+        cmd = ["zenity", "--file-selection", "--directory", "--title=选择项目目录"]
+    else:
+        raise StoreError(501, "当前环境不支持系统目录选择框，请直接粘贴路径或逐层浏览")
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired as e:
+        raise StoreError(408, "目录选择已超时") from e
+    except OSError as e:
+        raise StoreError(500, f"无法打开系统目录选择框：{e}") from e
+    if r.returncode != 0:
+        return {"cancelled": True}
+    chosen = (r.stdout or "").strip()
+    if not chosen:
+        return {"cancelled": True}
+    if len(chosen) > 1 and chosen.endswith("/"):
+        chosen = chosen.rstrip("/")
+    return {"path": chosen, "cancelled": False}
+
+
+def list_dirs(root_arg: str = "", rel: str = "", show_hidden: bool = False) -> dict:
     roots = allowed_roots()
     if root_arg:
         root = Path(root_arg).expanduser().resolve()
@@ -450,7 +602,7 @@ def list_dirs(root_arg: str = "", rel: str = "") -> dict:
     error = ""
     try:
         for p in sorted(cur.iterdir(), key=lambda x: x.name.lower()):
-            if p.name.startswith(".") or not p.is_dir():
+            if (not show_hidden and p.name.startswith(".")) or not p.is_dir():
                 continue
             target = p.resolve() if p.is_symlink() else p
             if target == p or is_under_roots(target, [root]):
@@ -460,4 +612,4 @@ def list_dirs(root_arg: str = "", rel: str = "") -> dict:
     except OSError:
         error = "无法读取目录，请检查访问权限。"
     return {"root": str(root), "rel": rel, "path": str(cur), "roots": [str(r) for r in roots],
-            "dirs": dirs, "unavailable": error}
+            "dirs": dirs, "unavailable": error, "show_hidden": bool(show_hidden)}

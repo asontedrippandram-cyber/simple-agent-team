@@ -188,7 +188,7 @@
 [data-skin="swifts"] header { padding: 13px 24px; background: var(--surface); }
 [data-skin="swifts"] .proj-name { font-size: 14px; }
 [data-skin="swifts"] .sep { margin: 0 2px; }
-.proj-name, .plan-name, .agents-pair, .meta-chip {
+.proj-name, .plan-name, .meta-chip {
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 [data-skin="swifts"] button.primary { box-shadow: var(--action-shadow); }

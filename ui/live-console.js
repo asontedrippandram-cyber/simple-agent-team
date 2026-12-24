@@ -8,6 +8,7 @@
   if (!dlg) return;
 
   const body = $("lc-body");
+  const titleNode = $("lc-title");
   const titleSub = $("lc-sub");
   const statusDot = $("lc-status-dot");
   const statusLabel = $("lc-status-text");
@@ -53,6 +54,8 @@
   let hasStreamedText = false;
   let timerId = 0;
   let rafId = 0;
+  let localSeq = 0;
+  let segmentGen = 0;
 
   // Map by item.id for live delta accumulation & pairing tool_start -> tool_end
   const textBlocks = new Map();     // id -> { node, raw, dirty }
@@ -107,6 +110,8 @@
     activeTextId = null;
     toolCount = 0;
     hasStreamedText = false;
+    localSeq = 0;
+    segmentGen = 0;
     countNode.textContent = "";
     jumpBtn.hidden = true;
   }
@@ -129,8 +134,13 @@
     }
     const active = Boolean(meta && meta.active);
     const replayed = Boolean(meta && meta.replayed);
-    statusDot.dataset.state = active ? "live" : (replayed ? "replay" : "idle");
-    statusLabel.textContent = active ? "实时回显中" : (replayed ? "最近一轮回放" : "等待开始");
+    const finished = Boolean(meta && meta.finished_at);
+    const failed = Boolean(finished && meta.ok === false);
+    if (titleNode) titleNode.textContent = (CN[curRole] || curRole) + "实况";
+    statusDot.dataset.state = active ? "live" : (failed ? "error" : ((finished || replayed) ? "replay" : "idle"));
+    statusLabel.textContent = active
+      ? "回显中"
+      : (finished ? (failed ? "本轮已中止/出错" : "本轮已结束") : (replayed ? "最近一轮回放" : "等待开始"));
     const parts = [];
     if (meta?.label) parts.push(meta.label);
     if (meta?.cli) parts.push(meta.cli);
@@ -186,7 +196,9 @@
     }
 
     if (kind === "thinking" || kind === "thinking_delta") {
-      const id = it.id || ("think-" + (it.seq || Date.now()));
+      const id = kind === "thinking_delta"
+        ? (segmentGen + ":" + (it.id || ("think-" + (++localSeq))))
+        : (it.id ? (segmentGen + ":" + it.id) : ("think-" + (++localSeq)));
       let blk = thinkBlocks.get(id);
       if (!blk) {
         const pre = el("pre", { className: "lc-think-body" }, "");
@@ -208,7 +220,9 @@
       const txt = it.text || "";
       if (!txt) return;
       hasStreamedText = true;
-      const id = it.id || ("text-" + (it.seq || Date.now()));
+      const id = kind === "text_delta"
+        ? (segmentGen + ":" + (it.id || ("text-" + (++localSeq))))
+        : (it.id && it.id !== "gm-msg" ? (segmentGen + ":" + it.id) : ("text-" + (++localSeq)));
       let blk = textBlocks.get(id);
       if (!blk) {
         clearStreamingCursor();
@@ -226,6 +240,7 @@
 
     if (kind === "tool_start") {
       clearStreamingCursor();
+      segmentGen++;
       toolCount++;
       updateCounts();
       const id = it.id || ("tool-" + (it.seq || toolCount));
@@ -256,6 +271,7 @@
 
     if (kind === "tool_end") {
       clearStreamingCursor();
+      segmentGen++;
       const id = it.id || "";
       let blk = id ? toolBlocks.get(id) : null;
       const ok = it.ok !== false;
@@ -383,7 +399,7 @@
     es.addEventListener("reset", () => {
       if (es !== stream) return;
       clearConsole();
-      showEmptyState("任务已重置，等待新任务开始…");
+      showEmptyState("任务已归档，等待新建任务开始…");
     });
     es.onerror = () => {
       if (es !== stream) return;

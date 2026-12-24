@@ -8,15 +8,23 @@ const fs = require('fs');
 class Elem {
   constructor(tag) {
     this.tag = tag; this.attrs = {}; this.children = []; this.className = ''; this.style = {};
-    this.hidden = false; this.disabled = false; this.value = ''; this.handlers = {};
+    this.hidden = false; this.disabled = false; this.value = ''; this.handlers = {}; this.listeners = {};
+    this.dataset = {};
     this.options = [{ value: 'implementer', disabled: false }, { value: 'verifier', disabled: false }];
     this.selectedIndex = 0;
   }
-  setAttribute(k, v) { this.attrs[k] = String(v); }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k.startsWith('data-')) this.dataset[k.slice(5)] = String(v); }
   getAttribute(k) { return this.attrs[k] || null; }
   appendChild(c) { this.children.push(c); return c; }
   append(...cs) { cs.forEach((c) => this.appendChild(c)); }
-  addEventListener() {}
+  prepend(...cs) { this.children.unshift(...cs); }
+  remove() {}
+  addEventListener(type, fn) { (this.listeners[type] || (this.listeners[type] = [])).push(fn); }
+  dispatchEvent(ev) {
+    const list = this.listeners[ev.type] || [];
+    for (const fn of list) fn(ev);
+    if (this.handlers[ev.type]) this.handlers[ev.type](ev);
+  }
   focus() {}
   querySelector() { return null; }
   get classList() { return { add() {}, remove() {}, toggle() {} }; }
@@ -58,7 +66,21 @@ global.window = {
       return n;
     },
     api: async (method, url) => (/\/pending$/.test(url || '') ? { msg: '待发消息预览内容' } : {}),
-    setMarkdown(el, raw) { if (el) el.textContent = raw || ''; }, toast() {}, fmtK: String, fmtHit: () => '0%', fmtClock: () => '00:00',
+    isSubmitKey(e, opts) {
+      if (!e || e.isComposing || e.keyCode === 229 || e.key === 'Process') return false;
+      if (e.key !== 'Enter') return false;
+      return opts && opts.multiline ? Boolean(e.metaKey || e.ctrlKey) : (!e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey);
+    },
+    setMarkdown(el, raw) { if (el) el.textContent = raw || ''; }, toast() {},
+    notifyError(err, opts) {
+      const msg = (err && typeof err === 'object' && err.message) ? String(err.message) : String(err || '操作失败');
+      const near = opts && opts.near;
+      const target = typeof near === 'string' ? getEl(near) : near;
+      if (target) { target.textContent = msg; target.hidden = false; return; }
+      const banner = getEl('error-banner'), msgEl = getEl('error-banner-msg');
+      msgEl.textContent = msg; banner.hidden = false;
+    },
+    fmtK: String, fmtHit: () => '0%', fmtClock: () => '00:00',
     CN: { implementer: '实施者', verifier: '验证者' },
     STATUS_TEXT: {
       idle: '空闲', running: '运行中', waiting: '等待确认', blocked: '受阻',

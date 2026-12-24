@@ -206,15 +206,26 @@ class Team:
                 "args": list(full_spec["args"]) if isinstance(full_spec.get("args"), list) else None,
             }
             if cli_changed:
-                had_history = bool(
-                    self.st["sessions"].get(role)
-                    or self.st.get("phase") == "loop"
-                    or role in (self.st.get("boot") or {})
-                    or in_flight
-                )
-                self.st["sessions"][role] = None
-                if had_history:
-                    self.st.setdefault("rehydrate_roles", {})[role] = {"from_cli": prev_cli, "to_cli": cli}
+                cur_sid = self.st["sessions"].get(role)
+                by_cli = self.st.setdefault("sessions_by_cli", {}).setdefault(role, {})
+                if cur_sid and prev_cli:
+                    by_cli[prev_cli] = cur_sid
+                restored_sid = by_cli.get(cli)
+                if restored_sid:
+                    # A -> B -> A round-trip: restore original CLI session without bogus handoff
+                    self.st["sessions"][role] = restored_sid
+                    (self.st.get("rehydrate_roles") or {}).pop(role, None)
+                else:
+                    had_history = bool(
+                        cur_sid
+                        or by_cli
+                        or self.st.get("phase") == "loop"
+                        or role in (self.st.get("boot") or {})
+                        or in_flight
+                    )
+                    self.st["sessions"][role] = None
+                    if had_history:
+                        self.st.setdefault("rehydrate_roles", {})[role] = {"from_cli": prev_cli, "to_cli": cli}
             self.save()
         return {
             "role": role,
@@ -225,11 +236,15 @@ class Team:
             "in_flight": in_flight,
         }
 
-    def _build_rehydrate_prefix(self, role: str, info: dict) -> str:
+    def _build_rehydrate_prefix(self, role: str, info: dict, kind: str = "handoff") -> str:
         """跨 CLI 切换时，为新接棒的 Agent 构造精炼的角色规则与进度交接上下文。"""
         tpl = prompt_file(self.dd, f"{role}.md")
         cut = tpl.find("## 方案")
         rules_part = tpl[:cut].strip() if cut > 0 else tpl.strip()
+        if role == "verifier" and kind == "tests":
+            t_start = tpl.find("## 现在开始：建测试轮")
+            if t_start > 0:
+                rules_part = rules_part + "\n\n" + tpl[t_start:].strip()
         rules_rendered = render(
             rules_part,
             tests_dir=self.cfg["tests_dir"],
@@ -315,7 +330,8 @@ class Team:
                 break
             delay = base_delay * (attempt + 1)
             self.bus.emit(
-                "warning", role=role, retry=attempt + 1, retry_delay=delay,
+                "warning", role=role, stage=self.stage_num, round=max(1, int(self.st.get("round") or 1)),
+                retry=attempt + 1, retry_delay=delay,
                 message=(f"{CN[role]}的调用失败，{delay:g} 秒后自动重试（第 {attempt + 1}/{retries} 次）：{err[:200]}")
             )
             if self._stop_event.wait(delay):
@@ -329,9 +345,10 @@ class Team:
             ag = self.agents[role]
             self._running_agents[role] = ag
             turn_rnd = self.st["round"] if rnd is None else rnd
+            is_stage1_bootstrap = self.st.get("phase") == "bootstrap" and self.stage_num == 1
             rehydrate_info = (
                 dict((self.st.get("rehydrate_roles") or {}).get(role) or {})
-                if (kind != "say" and not self.st["sessions"].get(role))
+                if (kind != "say" and not is_stage1_bootstrap and not self.st["sessions"].get(role))
                 else {}
             )
         turn_ok = False
@@ -342,7 +359,7 @@ class Team:
             actual_label = self._next_label(label)
             sent_name = f"{actual_label}.in.md"
             if rehydrate_info:
-                msg = self._build_rehydrate_prefix(role, rehydrate_info) + msg
+                msg = self._build_rehydrate_prefix(role, rehydrate_info, kind=kind) + msg
             note, allowed = progress_prompt(self.plan_lines, self.plan_index, self.stage_num, role, kind)
             msg += note
             (self.dd / "rounds" / sent_name).write_text(msg, encoding="utf-8")
@@ -400,6 +417,7 @@ class Team:
                         and (not a["error"] or self.st["sessions"].get(role))
                     ):
                         self.st["sessions"][role] = a["session"]
+                        self.st.setdefault("sessions_by_cli", {}).setdefault(role, {})[ag.cli] = a["session"]
                     if a["usage"]:
                         tot = self.st["usage"].setdefault(role, {"in": 0, "cached": 0, "out": 0, "turns": 0})
                         for k in ("in", "cached", "out"):
@@ -705,7 +723,10 @@ class Team:
             raise errors[0]
         vtext = Path(st["boot"]["verifier"]).read_text(encoding="utf-8")
         if not TESTS_RE.search(vtext):
-            self.bus.emit("warning", message="验证者的建测试汇报中没有 `TESTS: READY`，请留意其测试计划。")
+            self.bus.emit(
+                "warning", stage=self.stage_num, round=1,
+                message="验证者的建测试汇报中没有 `TESTS: READY`，请留意其测试计划。",
+            )
         boot_notes = ""
         if before_existing_tests and "implementer" in todo:
             after_tests = snapshot(tdir)
@@ -713,6 +734,8 @@ class Team:
             if modified_existing:
                 self.bus.emit(
                     "warning",
+                    stage=self.stage_num,
+                    round=1,
                     message=(
                         f"首轮期间既有验收测试文件（{self.cfg['tests_dir']}/）发生变更："
                         f"{', '.join(modified_existing[:8])}；请留意是否被实施者改动"
@@ -827,7 +850,8 @@ class Team:
                     notes = ""
                     if changed:
                         self.bus.emit(
-                            "warning", message=f"实施者改动了测试目录 {self.cfg['tests_dir']}/：{', '.join(changed[:8])}"
+                            "warning", stage=self.stage_num, round=rnd,
+                            message=f"实施者改动了测试目录 {self.cfg['tests_dir']}/：{', '.join(changed[:8])}",
                         )
                         notes = (
                             "⚠ 编排器检测到实施者本轮改动了验收测试目录中的文件："
@@ -852,7 +876,7 @@ class Team:
                 st["waiting"] = None
                 self.save()
                 r_now, u_now = st["round"], json.loads(json.dumps(st["usage"]))
-            self.bus.emit("error", message=str(e))
+            self.bus.emit("error", stage=self.stage_num, round=max(1, int(r_now or 1)), message=str(e))
             self.bus.emit("run_finished", status="error", round=r_now, usage=u_now)
             return 1
         except KeyboardInterrupt:

@@ -12,10 +12,32 @@
   let logViewMode = "structured";
   let pendingSay = null;
   let connTimer = null;
-  // 横幅每次重绘都会重建输入框，用草稿变量保住正在输入的内容
+  let lastBannerKey = null, bannerComposing = false, bannerRenderPending = false;
+  let curEvStage = 1, curEvRound = 1;
+  // 横幅按需重绘，仍保留草稿变量以跨状态或切换后恢复
   let noteDraft = "", gateDraft = "", replyDraft = "";
   const cards = new Map(), notices = [], checkCards = new Map(), checkPreNodes = new Map();
-  const expandedStages = new Set();
+  const userExpandedStages = new Set();
+
+  function isSubmitKey(e, opts) {
+    if (typeof D.isSubmitKey === "function") return D.isSubmitKey(e, opts);
+    if (!e || e.isComposing || e.keyCode === 229 || e.key === "Process") return false;
+    if (e.key !== "Enter") return false;
+    return opts && opts.multiline ? Boolean(e.metaKey || e.ctrlKey) : (!e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey);
+  }
+
+  function activeDisplayRound() {
+    if (!state) return 0;
+    const curStage = Number(state.stage || 1);
+    let maxRun = 0;
+    for (const c of cards.values()) {
+      if (c.state === "running" && c.kind !== "say" && Number(c.stage || 1) === curStage) {
+        maxRun = Math.max(maxRun, Number(c.round || 1));
+      }
+    }
+    if (maxRun) return maxRun;
+    return (state.status === "running" && (state.round || 0) === 0) ? 1 : (state.round || 0);
+  }
 
   function notifyStatus(st, detail) {
     if (D.settings && D.settings.notifications === false) return;
@@ -75,9 +97,9 @@
     }
     pair.appendChild(el("button", {
       type: "button", className: "plain agent-tune",
-      title: "在运行或暂停中动态调整 Agent、模型与思考等级",
+      title: "在运行或暂停中动态调整角色（Agent、模型与思考等级）",
       onClick: () => D.openRolesDialog && D.openRolesDialog()
-    }, "调整"));
+    }, "调整角色"));
     D.monitor.update(state);
     D.planProgress.refresh();
     const item = document.querySelector('.project-item[aria-current="true"]');
@@ -87,7 +109,7 @@
       item.querySelector("i")?.setAttribute("aria-label", STATUS_TEXT[st] || st);
     }
     const stages = state.stages || [];
-    const dispRound = (st === "running" && (state.round || 0) === 0) ? 1 : (state.round || 0);
+    const dispRound = activeDisplayRound();
     const roundText = dispRound ? ("第 " + dispRound + "/" + (state.max_rounds || 5) + " 轮") : "待开始";
     $("round").textContent = stages.length >= 2 ? ("阶段 " + (state.stage || 1) + "/" + stages.length + " · " + roundText) : roundText;
 
@@ -136,6 +158,7 @@
     }
     comp.setAttribute("data-mode", mode);
     comp.placeholder = ph;
+    comp.title = ph;
     sendBtn.textContent = lbl;
     roleSel.hidden = mode !== "say";
     if (mode === "say") {
@@ -147,7 +170,7 @@
       }
       comp.disabled = sendBtn.disabled = !any;
       showFooter = any;
-      if (!any) comp.placeholder = "尚无可用会话";
+      if (!any) { comp.placeholder = "尚无可用会话"; comp.title = "尚无可用会话"; }
     } else {
       comp.disabled = sendBtn.disabled = true;
       showFooter = false;
@@ -163,9 +186,67 @@
     if (pid === D.pid) pendingData = data;
   }
 
-  function renderNextBanner() {
+  function bannerRenderKey() {
+    if (!state) return "none";
+    const st = state.status || "idle";
+    const extLocked = Boolean(state.lock && !state.running);
+    const hasPlan = Boolean(D.workspace?.plan && D.workspace.plan());
+    return JSON.stringify({
+      pid: D.pid || "",
+      st,
+      extLocked,
+      lock: extLocked ? [state.lock.mode, state.lock.pid] : null,
+      running: Boolean(state.running),
+      hasPlan,
+      pauseRequested: Boolean(pauseRequested),
+      queued_notes: state.queued_notes || [],
+      waiting: state.waiting || null,
+      stage: state.stage || 1,
+      blocked_role: state.blocked_role || "",
+      blocked_info: state.blocked_info || null,
+      blocked_tail: state.blocked_tail || "",
+      pending: state.pending || null,
+      pendingExpanded: Boolean(pendingExpanded),
+      pendingRole,
+      pendingMsg: pendingData?.msg || "",
+      pendingVerMsg: pendingData?.verifier_msg || "",
+      max_rounds: state.max_rounds || 5,
+      last_error: state.last_error || null,
+      error_log_tail: state.error_log_tail || "",
+      stage_log: state.stage_log || [],
+      round: state.round || 0,
+      plan_edited: Boolean(state.plan_edited),
+      checks: (state.checks || []).map((c) => c.name),
+      check_running: Boolean(state.check_running),
+    });
+  }
+
+  const bannerBoxInit = $("next-banner");
+  if (bannerBoxInit && typeof bannerBoxInit.addEventListener === "function") {
+    bannerBoxInit.addEventListener("compositionstart", () => { bannerComposing = true; });
+    bannerBoxInit.addEventListener("compositionend", () => {
+      bannerComposing = false;
+      if (bannerRenderPending) {
+        bannerRenderPending = false;
+        renderNextBanner();
+      }
+    });
+  }
+
+  function renderNextBanner(force) {
     const box = $("next-banner");
-    if (!state) { box.textContent = ""; return; }
+    if (bannerComposing && !force) {
+      bannerRenderPending = true;
+      return;
+    }
+    if (!state) {
+      lastBannerKey = null;
+      box.textContent = "";
+      return;
+    }
+    const key = bannerRenderKey();
+    if (!force && key === lastBannerKey && box.children && box.children.length > 0) return;
+    lastBannerKey = key;
     const st = state.status || "idle";
     const newTask = () => D.workspace.newTask();
     if (st !== "running") noteDraft = "";
@@ -187,7 +268,7 @@
     if (extLocked) {
       box.appendChild(el("div", { className: "banner-row" },
         el("span", { className: "banner-title" }, "外部实例运行中（" + state.lock.mode + ", pid=" + state.lock.pid + "）"),
-        el("button", { className: "primary", onClick: () => loadRunView().catch(err => toast(err.message)) }, "刷新状态")
+        el("button", { className: "primary", onClick: () => loadRunView().catch(err => D.notifyError(err)) }, "刷新状态")
       ));
       return;
     }
@@ -197,12 +278,12 @@
       className: "sm", disabled: Boolean(state.check_running),
       onClick: async () => {
         try { await api("POST", D.apiBase() + "/checks/" + encodeURIComponent(c.name) + "/run", {}); toast("开始检查：" + c.name); }
-        catch (e) { toast(e.message); }
+        catch (e) { D.notifyError(e); }
       }
     }, "检查 · " + c.name);
 
     const planEditedWarn = (state.plan_edited && ["stopped", "error", "max_rounds", "blocked"].includes(st))
-      ? el("div", { className: "event-note warning" }, "⚠ 方案文件在任务开始后被修改。「继续」使用的是任务开始时的方案版本；想按新方案执行请新建任务。")
+      ? el("div", { className: "event-note warning" }, "⚠ 方案文件在任务开始后被修改。「继续任务」使用的是任务开始时的方案版本；想按新方案执行请新建任务。")
       : null;
 
     if (state.running && !["running", "waiting", "blocked"].includes(st)) {
@@ -214,14 +295,14 @@
       box.appendChild(el("div", { className: "banner-row" },
         el("span", { className: "banner-title" }, hasPlan ? "准备开始协作" : "先准备一份方案"),
         el("button", { className: "primary", onClick: () => hasPlan ? D.workspace.newTask() : D.workspace.createPlan() },
-          hasPlan ? "启动任务" : "新建方案")
+          hasPlan ? "新建任务" : "新建方案")
       ));
     } else if (st === "running") {
       const noteInput = el("input", {
         type: "text",
         placeholder: "补充说明，将在下次转交时发送…",
         value: noteDraft,
-        onInput: (e) => { noteDraft = e.target.value; }
+        onInput: (e) => { noteDraft = e.target.value; if (noteInput.value !== noteDraft) noteInput.value = noteDraft; }
       });
       const submitNote = async () => {
         const txt = noteInput.value.trim();
@@ -231,10 +312,10 @@
           noteDraft = "";
           toast("已附加到下一条待发消息");
           await refreshStateOnly();
-        } catch (e) { toast(e.message); }
+        } catch (e) { D.notifyError(e); }
       };
       noteInput.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") { e.preventDefault(); submitNote(); }
+        if (isSubmitKey(e, { multiline: false })) { e.preventDefault(); submitNote(); }
       });
       if (pauseRequested) box.appendChild(el("span", {className:"banner-title"}, "已请求本轮后暂停"));
       const qnotes = state.queued_notes || [];
@@ -245,7 +326,7 @@
             txt.length > 40 ? txt.slice(0, 40) + "…" : txt,
             el("button", { title: "撤回", onClick: async () => {
               try { await api("DELETE", D.apiBase() + "/notes/" + idx); await refreshStateOnly(); toast("已撤回"); }
-              catch (e) { toast(e.message); }
+              catch (e) { D.notifyError(e); }
             } }, "×")
           ));
         });
@@ -261,12 +342,12 @@
       const isSwitch = Boolean(w.stage_switch && w.prev_stage);
       const title = isSwitch
         ? ("阶段回顾：第 " + w.prev_stage.stage + " 阶段「" + w.prev_stage.title + "」已通过（" + w.prev_stage.rounds + " 轮）")
-        : ("⏸ " + (w.desc || "等待确认放行"));
-      const noteInput = el("input", { type: "text", placeholder: "附加补充说明（可选）…", value: gateDraft, onInput: (e) => { gateDraft = e.target.value; } });
+        : ("⏸ " + (w.desc || "等待确认发送"));
+      const noteInput = el("input", { type: "text", placeholder: "附加补充说明（可选，按 Enter 确认）…", value: gateDraft, onInput: (e) => { gateDraft = e.target.value; if (noteInput.value !== gateDraft) noteInput.value = gateDraft; } });
       noteInput.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); doContinue(noteInput.value.trim() ? { note: noteInput.value.trim() } : {}); }
+        if (isSubmitKey(e, { multiline: false })) { e.preventDefault(); doContinue(noteInput.value.trim() ? { note: noteInput.value.trim() } : {}); }
       });
-      const primaryLabel = isSwitch ? ("进入阶段 " + (state.stage || 2)) : "放行";
+      const primaryLabel = isSwitch ? ("进入阶段 " + (state.stage || 2)) : "确认发送";
       const acts = el("div", { className: "banner-actions" });
       if (isSwitch && w.prev_stage.report) {
         const repFile = w.prev_stage.report.split("/").pop();
@@ -275,7 +356,7 @@
         acts.appendChild(el("button", { className: "sm", onClick: () => openDrawerTab({ label: "all", role: "implementer" }, "changes") }, "查看改动"));
         for (const c of checks) acts.appendChild(runCheckBtn(c));
       }
-      acts.appendChild(el("button", { className: "sm", onClick: () => D.openRolesDialog && D.openRolesDialog() }, "调整模型"));
+      acts.appendChild(el("button", { className: "sm", onClick: () => D.openRolesDialog && D.openRolesDialog() }, "调整角色"));
       acts.appendChild(el("button", { className: "sm danger", onClick: doStop }, "停止"));
       acts.appendChild(el("button", { className: "primary", onClick: () => doContinue(noteInput.value.trim() ? { note: noteInput.value.trim() } : {}) }, primaryLabel));
       box.appendChild(el("div", { className: "banner-row" }, el("span", { className: "banner-title" }, title), acts));
@@ -305,20 +386,20 @@
       restoreFocus(noteInput);
     } else if (st === "blocked") {
       const who = CN[state.blocked_role] || "角色";
-      const replyInput = el("textarea", { rows: "2", placeholder: "输入给" + who + "的回复（⌘/Ctrl+Enter 提交）…", value: replyDraft, onInput: (e) => { replyDraft = e.target.value; } });
+      const replyInput = el("textarea", { rows: "2", placeholder: "输入给" + who + "的回复（⌘/Ctrl+Enter 提交）…", value: replyDraft, onInput: (e) => { replyDraft = e.target.value; if (replyInput.value !== replyDraft) replyInput.value = replyDraft; } });
       const submitReply = async () => {
         const txt = replyInput.value.trim();
         if (!txt) { toast("请输入回复内容"); replyInput.focus(); return; }
         try { await api("POST", D.apiBase() + "/reply", { text: txt }); replyDraft = ""; toast("已发送回复"); await refreshStateOnly(); }
-        catch (e) { toast(e.message); }
+        catch (e) { D.notifyError(e); }
       };
       replyInput.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submitReply(); }
+        if (isSubmitKey(e, { multiline: true })) { e.preventDefault(); submitReply(); }
       });
       box.appendChild(el("div", { className: "banner-row" },
         el("span", { className: "banner-title" }, "⛔ 等待你的决策（来自" + who + "）"),
         el("div", { className: "banner-actions" },
-          el("button", { className: "sm", onClick: () => D.openRolesDialog && D.openRolesDialog(state.blocked_role || "implementer") }, "调整模型"),
+          el("button", { className: "sm", onClick: () => D.openRolesDialog && D.openRolesDialog(state.blocked_role || "implementer") }, "调整角色"),
           el("button", { className: "sm", onClick: () => openDrawerTab({ label: "session", role: state.blocked_role || "implementer" }, "session") }, "查看完整报告"),
           el("button", { className: "sm danger", onClick: doStop }, "停止"),
           el("button", { className: "primary", onClick: submitReply }, "回复并继续")
@@ -352,7 +433,7 @@
         el("span", { className: "banner-title" }, next),
         el("div", { className: "banner-actions" },
           state.pending ? el("button", { className: "plain text-action", onClick: async () => { await refreshPending(); pendingExpanded = !pendingExpanded; renderNextBanner(); } }, pendingExpanded ? "收起消息" : "待发消息") : null,
-          el("button", { onClick: newTask }, "新任务"),
+          el("button", { onClick: newTask }, "新建任务"),
           el("button", { className: "primary", onClick: () => doContinue({}) }, "继续任务")
         )
       ));
@@ -362,18 +443,18 @@
         el("span", { className: "banner-title" }, "⏹ 阶段 " + (state.stage || 1) + " 已用完 " + (state.max_rounds || 5) + " 轮，仍未通过"),
         el("div", { className: "banner-actions" },
           el("button", { onClick: () => { $("dlg-add-rounds").value = "2"; $("rounds-dialog").showModal(); } }, "自定义轮数"),
-          el("button", { onClick: newTask }, "新任务"),
+          el("button", { onClick: newTask }, "新建任务"),
           el("button", { className: "primary", onClick: () => doContinue({ rounds: (state.max_rounds || 5) + 2 }) }, "再给 2 轮")
         )
       ));
     } else if (st === "error") {
       const errRole = (state.last_error && state.last_error.role) || "implementer";
-      const errMsg = (state.last_error && state.last_error.message) || "运行出错，请查看日志";
+      const errMsg = (state.last_error && state.last_error.message) || "运行出错，请查看原始日志";
       box.appendChild(el("div", { className: "banner-row" },
         el("span", { className: "banner-title" }, "✖ 出错：" + errMsg),
         el("div", { className: "banner-actions" },
-          el("button", { className: "sm", onClick: () => openDrawerTab({ label: "log", role: errRole }, "log") }, "查看完整日志"),
-          el("button", { className: "sm", onClick: () => D.openRolesDialog ? D.openRolesDialog(errRole) : D.go("#/p/" + D.pid + "/settings") }, "切换 Agent / 模型"),
+          el("button", { className: "sm", onClick: () => openDrawerTab({ label: "log", role: errRole }, "log") }, "查看原始日志"),
+          el("button", { className: "sm", onClick: () => D.openRolesDialog ? D.openRolesDialog(errRole) : D.go("#/p/" + D.pid + "/settings") }, "调整角色"),
           el("button", { className: "primary", onClick: () => doContinue({}) }, "重试")
         )
       ));
@@ -384,7 +465,7 @@
         : ("共 " + (state.round || 0) + " 轮");
       const acts = el("div", { className: "banner-actions" });
       for (const c of checks) acts.appendChild(runCheckBtn(c));
-      acts.appendChild(el("button", { onClick: newTask }, "新任务"));
+      acts.appendChild(el("button", { onClick: newTask }, "新建任务"));
       acts.appendChild(el("button", { className: "primary", onClick: () => openDrawerTab({ label: "all", role: "implementer" }, "changes") }, "查看改动"));
       box.appendChild(el("div", { className: "banner-row" },
         el("span", { className: "banner-title" }, "验证通过 · " + stageTxt),
@@ -407,12 +488,25 @@
     return { label, stage: m && m[1] ? Number(m[1]) : 1, role: m ? m[3] : "implementer", round: m ? Number(m[2]) : 1, kind, state: "done", report: fname, sent: label + ".in.md" };
   }
 
-  function buildRoundGroups(list, onCardClick) {
+  function renderNoticeNode(n) {
+    const src = "阶段 " + (n.stage || 1) + " · 第 " + (n.round || 1) + " 轮";
+    return el("div", { className: "event-note " + n.level, "data-stage": n.stage || 1, "data-round": n.round || 1 },
+      (n.level === "warning" ? "⚠ " : "✖ ") + "[" + src + "] " + n.message);
+  }
+
+  function buildRoundGroups(list, onCardClick, stageNotices) {
     const out = [], groups = new Map();
     for (const c of list) {
       const r = c.round > 0 ? c.round : 1;
       if (!groups.has(r)) groups.set(r, []);
       groups.get(r).push(c);
+    }
+    const noticesByRound = new Map();
+    for (const n of (stageNotices || [])) {
+      const r = n.round > 0 ? n.round : 1;
+      if (!noticesByRound.has(r)) noticesByRound.set(r, []);
+      noticesByRound.get(r).push(n);
+      if (!groups.has(r)) groups.set(r, []);
     }
     for (const r of Array.from(groups.keys()).sort((a, b) => a - b)) {
       const row = el("div", { className: "cards" });
@@ -460,20 +554,31 @@
           el("div", { className: "card-meta" }, ...metaNodes)
         ));
       }
-      out.push(el("div", { className: "round-group" }, el("div", { className: "round-header" }, "第 " + r + " 轮"), row));
+      const grp = el("div", { className: "round-group", "data-round": r }, el("div", { className: "round-header" }, "第 " + r + " 轮"));
+      if (groups.get(r).length) grp.appendChild(row);
+      for (const n of (noticesByRound.get(r) || [])) grp.appendChild(renderNoticeNode(n));
+      out.push(grp);
     }
     return out;
   }
 
-  function buildStageTimeline(list, stages, stageLog, expandedSet, curStage, status, onCard, onToggleStage, cardLookup) {
+  function buildStageTimeline(list, stages, stageLog, expandedSet, curStage, status, onCard, onToggleStage, cardLookup, allNotices) {
     const nodes = [];
+    const nList = Array.isArray(allNotices) ? allNotices : [];
     if (stages && stages.length >= 2) {
       const logMap = new Map((stageLog || []).map((x) => [Number(x.stage), x]));
       const byStage = new Map();
+      const noticesByStage = new Map();
       for (const c of list) {
         const s = Number(c.stage) || 1;
         if (!byStage.has(s)) byStage.set(s, []);
         byStage.get(s).push(c);
+      }
+      for (const n of nList) {
+        const s = Number(n.stage) || 1;
+        if (!noticesByStage.has(s)) noticesByStage.set(s, []);
+        noticesByStage.get(s).push(n);
+        if (!byStage.has(s)) byStage.set(s, []);
       }
       const cs = Number(curStage || 1);
       if (!byStage.has(cs) && status && status !== "idle") byStage.set(cs, []);
@@ -481,6 +586,7 @@
         const title = stages[s - 1] || ("阶段 " + s);
         const log = logMap.get(s);
         const sec = el("div", { className: "stage-section", "data-stage": s });
+        const sNotices = noticesByStage.get(s) || [];
         if (log) {
           const isOpen = expandedSet.has(s);
           const repFile = log.report ? log.report.split("/").pop() : "";
@@ -495,15 +601,15 @@
             head.appendChild(el("button", { type: "button", className: "sm", onClick: () => onCard(lookup || { label: repLabel, role: "verifier", report: repFile, sent: repLabel + ".in.md" }) }, "查看结论"));
           }
           sec.appendChild(head);
-          if (isOpen) for (const grp of buildRoundGroups(byStage.get(s), onCard)) sec.appendChild(grp);
+          if (isOpen) for (const grp of buildRoundGroups(byStage.get(s), onCard, sNotices)) sec.appendChild(grp);
         } else {
           sec.appendChild(el("div", { className: "stage-heading" }, title));
-          for (const grp of buildRoundGroups(byStage.get(s), onCard)) sec.appendChild(grp);
+          for (const grp of buildRoundGroups(byStage.get(s), onCard, sNotices)) sec.appendChild(grp);
         }
         nodes.push(sec);
       }
     } else {
-      for (const grp of buildRoundGroups(list, onCard)) nodes.push(grp);
+      for (const grp of buildRoundGroups(list, onCard, nList)) nodes.push(grp);
     }
     return nodes;
   }
@@ -521,11 +627,12 @@
     const stages = (state && state.stages) || [];
     const onCard = (c) => openDrawerTab(c, ["failed", "stopped"].includes(c.state) ? "log" : "report");
     const stageNodes = buildStageTimeline(
-      list, stages, (state && state.stage_log) || [], expandedStages,
+      list, stages, (state && state.stage_log) || [], userExpandedStages,
       (state && state.stage) || 1, state && state.status,
       onCard,
-      (s) => { if (expandedStages.has(s)) expandedStages.delete(s); else expandedStages.add(s); renderTimeline(); },
-      (lbl) => cards.get(lbl)
+      (s) => { if (userExpandedStages.has(s)) userExpandedStages.delete(s); else userExpandedStages.add(s); renderTimeline(); },
+      (lbl) => cards.get(lbl),
+      notices.slice(-12)
     );
     for (const n of stageNodes) root.appendChild(n);
 
@@ -544,10 +651,6 @@
         pre
       );
       root.appendChild(box);
-    }
-
-    for (const n of notices.slice(-6)) {
-      root.appendChild(el("div", { className: "event-note " + n.level }, (n.level === "warning" ? "⚠ " : "✖ ") + n.message));
     }
   }
 
@@ -826,10 +929,10 @@
               inp.value = "";
               toast("已发送追问，等待回复…");
               loadDrawer();
-            } catch (e) { toast(e.message); }
+            } catch (e) { D.notifyError(e); }
           };
           inp.addEventListener("keydown", (e) => {
-            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); doDrawerSay(); }
+            if (isSubmitKey(e, { multiline: true })) { e.preventDefault(); doDrawerSay(); }
           });
           const btn = el("button", { className: "primary sm", disabled: !canSay, onClick: doDrawerSay }, "发送追问");
           body.appendChild(el("div", { className: "banner-inline", style: "margin-top:12px" }, inp, btn));
@@ -945,11 +1048,16 @@
     if (t === "run_started") {
       pauseRequested = false;
       notices.length = 0;
+      userExpandedStages.clear();
+      curEvStage = Number(ev.stage || 1);
+      curEvRound = 1;
       if (isLive) selectTab("live");
       if (isLive && state) Object.assign(state, { status: "running", max_rounds: ev.max_rounds, pause_each: ev.pause_each, pause_mode: ev.pause_mode || "never", stage: ev.stage || 1, stages: ev.stages || [] });
       if (isLive) { renderHeader(); renderNextBanner(); scheduleRefresh(); }
       paintTimeline();
     } else if (t === "stage_started") {
+      curEvStage = Number(ev.stage || 1);
+      curEvRound = 1;
       if (isLive && state) { state.stage = ev.stage; state.round = 1; }
       if (isLive) { renderHeader(); scheduleRefresh(); }
       paintTimeline();
@@ -958,15 +1066,16 @@
         state.stage_log = (state.stage_log || []).filter((x) => Number(x.stage) !== Number(ev.stage));
         state.stage_log.push({ stage: ev.stage, title: ev.title, rounds: ev.rounds, report: ev.report });
       }
-      expandedStages.delete(Number(ev.stage));
       if (isLive) { renderHeader(); scheduleRefresh(); }
       paintTimeline();
     } else if (t === "turn_started") {
+      if (ev.stage) curEvStage = Number(ev.stage);
+      if (ev.round && ev.kind !== "say") curEvRound = Number(ev.round);
       if (isLive && state && ev.kind !== "say") {
         state.round = ev.round || 1;
         state.status = "running";
       }
-      cards.set(ev.label, { label: ev.label, stage: ev.stage || 1, role: ev.role, round: ev.round, kind: ev.kind, cli: ev.cli, model: ev.model, state: "running" });
+      cards.set(ev.label, { label: ev.label, stage: ev.stage || curEvStage || 1, role: ev.role, round: ev.round, kind: ev.kind, cli: ev.cli, model: ev.model, state: "running" });
       paintTimeline();
       if (isLive) { renderHeader(); renderNextBanner(); }
     } else if (t === "turn_failed") {
@@ -991,7 +1100,12 @@
         scheduleRefresh();
       }
     } else if (t === "warning") {
-      notices.push({ seq: ev.seq, level: "warning", message: ev.message, retry: Boolean(ev.retry), role: ev.role || "" });
+      notices.push({
+        seq: ev.seq, level: "warning", message: ev.message,
+        retry: Boolean(ev.retry), role: ev.role || "",
+        stage: Number(ev.stage || curEvStage || (state && state.stage) || 1),
+        round: Number(ev.round || curEvRound || (state && state.round) || 1),
+      });
       paintTimeline();
     } else if (t === "waiting") {
       pauseRequested = false; pendingExpanded = false; pendingRole = "implementer";
@@ -1020,7 +1134,11 @@
       const hadSay = Boolean(pendingSay);
       pendingSay = null;
       if (isLive && hadSay && state) state.running = false;
-      notices.push({ seq: ev.seq, level: "error", message: ev.message });
+      notices.push({
+        seq: ev.seq, level: "error", message: ev.message,
+        stage: Number(ev.stage || curEvStage || (state && state.stage) || 1),
+        round: Number(ev.round || curEvRound || (state && state.round) || 1),
+      });
       paintTimeline();
       if (isLive) {
         notifyStatus("error", ev.message); scheduleRefresh();
@@ -1070,7 +1188,7 @@
 
   // 归档（重置 / 新任务）后事件序号从 1 重新计数：清空本地状态并重新加载，避免旧序号挡住新事件
   function handleReset() {
-    loadRunView(true).catch(err => toast(err.message));
+    loadRunView(true).catch(err => D.notifyError(err));
   }
 
   async function probeConnection() {
@@ -1128,12 +1246,12 @@
       await api("POST", D.apiBase() + "/continue", body || {});
       gateDraft = "";
       await refreshStateOnly();
-    } catch (err) { toast(err.message); }
+    } catch (err) { D.notifyError(err); }
   }
 
   async function doStop() {
     try { await api("POST", D.apiBase() + "/stop", {}); toast("正在停止…"); }
-    catch (err) { toast(err.message); }
+    catch (err) { D.notifyError(err); }
   }
 
   async function handleComposerSend() {
@@ -1148,7 +1266,7 @@
         toast("已向" + (CN[role] || role) + "发送提问，请留意时间线或会话抽屉");
       }
       await refreshStateOnly();
-    } catch (err) { toast(err.message); }
+    } catch (err) { D.notifyError(err); }
   }
 
   function renderTakeover() {
@@ -1170,10 +1288,13 @@
     if (resetLocal) {
       D.run.closeSSE();
       state = null;
+      lastBannerKey = null;
+      bannerComposing = bannerRenderPending = false;
+      curEvStage = curEvRound = 1;
       noteDraft = gateDraft = replyDraft = "";
       pauseRequested = pendingExpanded = false;
       activeCheckBuf = {};
-      cards.clear(); notices.length = 0; checkCards.clear(); checkPreNodes.clear(); expandedStages.clear();
+      cards.clear(); notices.length = 0; checkCards.clear(); checkPreNodes.clear(); userExpandedStages.clear();
       seenSeq = initialSeq = 0; pendingData = null; pendingSay = null; closeDrawer();
     }
     if (!D.pid) return;
@@ -1207,16 +1328,15 @@
   $("dlg-rounds-cancel").addEventListener("click", () => $("rounds-dialog").close());
   $("btn-pause").addEventListener("click", async () => {
     try { await api("POST", D.apiBase() + "/pause", {}); pauseRequested = true; renderHeader(); renderNextBanner(); toast("已请求本轮后暂停"); }
-    catch (err) { toast(err.message); }
+    catch (err) { D.notifyError(err); }
   });
   $("btn-stop").addEventListener("click", doStop);
-  if ($("btn-open-live")) $("btn-open-live").addEventListener("click", () => {
-    $("more-popover").hidden = true;
-    const activeCard = Array.from(cards.values()).find((c) => c.state === "running");
-    if (D.liveConsole) D.liveConsole.open(activeCard ? activeCard.role : "implementer");
-  });
   $("btn-open-session").addEventListener("click", () => { $("more-popover").hidden = true; openDrawerTab({ label: "session", role: "implementer" }, "session"); });
   $("btn-open-changes").addEventListener("click", () => { $("more-popover").hidden = true; openDrawerTab({ label: "all", role: "implementer" }, "changes"); });
+  if ($("btn-open-preflight")) $("btn-open-preflight").addEventListener("click", () => {
+    $("more-popover").hidden = true;
+    if (D.openPreflightDialog) D.openPreflightDialog();
+  });
   for (const button of document.querySelectorAll?.("[data-live-role]") || []) {
     button.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -1226,8 +1346,7 @@
   for (const role of ["implementer", "verifier"]) {
     const cardNode = $("live-" + role);
     if (cardNode && typeof cardNode.addEventListener === "function") {
-      cardNode.addEventListener("click", (e) => {
-        if (e.target && e.target.closest && e.target.closest("[data-log-role]")) return;
+      cardNode.addEventListener("click", () => {
         if (D.liveConsole) D.liveConsole.open(role);
       });
       cardNode.addEventListener("keydown", (e) => {
@@ -1238,13 +1357,6 @@
       });
     }
   }
-  for (const button of document.querySelectorAll?.("[data-log-role]") || []) {
-    button.addEventListener("click", (e) => {
-      e.stopPropagation();
-      openDrawerTab({label:"log", role:button.dataset.logRole}, "log");
-    });
-  }
-  $("btn-open-log").addEventListener("click", () => { $("more-popover").hidden = true; openDrawerTab({ label: "log", role: "implementer" }, "log"); });
   $("btn-takeover").addEventListener("click", (e) => {
     $("more-popover").hidden = true;
     $("btn-more").setAttribute("aria-expanded", "false");
@@ -1257,13 +1369,14 @@
     try {
       await api("POST", D.apiBase() + "/reset", {});
       await loadRunView(true);
-      toast("已归档并清空，可在「历史」中回看");
-    } catch (err) { toast(err.message); }
+      if (typeof D.onTaskArchived === "function") await D.onTaskArchived();
+      toast("已归档任务，可在「历史记录」中回看");
+    } catch (err) { D.notifyError(err); }
   });
   $("composer-send").addEventListener("click", handleComposerSend);
-  // U12: Cmd/Ctrl + Enter sends, Enter inserts newline
+  // U12: Cmd/Ctrl + Enter sends, Enter inserts newline (IME-safe)
   $("composer").addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); handleComposerSend(); }
+    if (isSubmitKey(e, { multiline: true })) { e.preventDefault(); handleComposerSend(); }
   });
   $("drawer-close").addEventListener("click", closeDrawer);
   if ($("drawer-backdrop")) $("drawer-backdrop").addEventListener("click", closeDrawer);

@@ -132,7 +132,7 @@ def write_config(workdir: Path, body: dict) -> dict:
             bin_val = spec.get("bin") if "bin" in spec else (None if cli_changed else cur[r].get("bin"))
             if bin_val:
                 new_role["bin"] = str(bin_val).strip()
-            env_val = spec.get("env") if "env" in spec else cur[r].get("env")
+            env_val = spec.get("env") if "env" in spec else (None if cli_changed else cur[r].get("env"))
             if env_val is not None:
                 if not isinstance(env_val, dict):
                     raise StoreError(400, f"{r}.env 必须为键值对对象")

@@ -169,13 +169,21 @@ def load_config(duet_dir: Path, args=None):
                 cfg[k].update(v)
             elif not k.startswith("_"):
                 cfg[k] = v
-    for role, opt in (("implementer", getattr(args, "impl", None)), ("verifier", getattr(args, "verify", None))):
+    for role, opt, eff_opt in (
+        ("implementer", getattr(args, "impl", None), getattr(args, "impl_effort", None)),
+        ("verifier", getattr(args, "verify", None), getattr(args, "verify_effort", None)),
+    ):
         if opt:  # 形如 claude 或 codex:gpt-5（加冒号且留空如 claude: 表示清除模型用默认）
             cli, sep, model = opt.partition(":")
             if cli != cfg[role]["cli"]:
                 cfg[role] = {"cli": cli, "model": "", "effort": "", "args": None}
             if sep:
                 cfg[role]["model"] = model
+        if eff_opt is not None:
+            eff = str(eff_opt).strip()
+            if eff and not re.match(r"^[A-Za-z0-9_-]{1,32}$", eff):
+                die(f"无效的思考等级：{eff}")
+            cfg[role]["effort"] = eff
     for role in ROLES:
         if cfg[role]["cli"] not in ADAPTERS:
             die(f"不支持的 cli: {cfg[role]['cli']}（可选 {', '.join(ADAPTERS)}）")

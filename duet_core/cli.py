@@ -217,6 +217,8 @@ def main():
     def agent_opts(p):
         p.add_argument("--impl", help="实施者 CLI：claude / codex / agy / opencode / gemini，可带模型：codex:gpt-5")
         p.add_argument("--verify", help="验证者 CLI，同上")
+        p.add_argument("--impl-effort", help="实施者思考等级（如 low / medium / high / xhigh / max）")
+        p.add_argument("--verify-effort", help="验证者思考等级，同上")
 
     sub.add_parser("init", help="在项目中生成 .duet/config.json 与可编辑的提示词")
     p = sub.add_parser("run", help="开始或继续协作")

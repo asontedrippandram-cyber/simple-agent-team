@@ -74,7 +74,7 @@ class AiPlanningTest(unittest.TestCase):
 
     def test_required_for_create_and_open(self):
         post = self.server()
-        # B08: fixed templates & opening existing directories work without configuring an AI planner
+        # Stage 1-B: POST /api/projects only registers/creates immediately without running AI analysis
         code, data = post({"name": "tpl-proj", "template": "blank", "init_git": False})
         self.assertEqual(code, 201, data)
         self.assertEqual(data["planning"]["status"], "template")
@@ -82,12 +82,10 @@ class AiPlanningTest(unittest.TestCase):
         code, data = post({"path": str(self.wd)})
         self.assertEqual(code, 200, data)
         self.assertEqual(data["planning"]["status"], "skipped")
-        # Explicit AI planning requests still require a configured planner
-        for body in ({"name": "need-ai", "template": "auto"}, {"name": "need-goal", "goal": "构建功能"}):
-            code, data = post(body)
-            self.assertEqual(code, 400)
-            self.assertIn("模型", data["error"])
-        self.assertFalse((self.root / "need-ai").exists())
+        code, data = post({"name": "plain-empty", "template": "auto", "init_git": False})
+        self.assertEqual(code, 201, data)
+        self.assertEqual(data["planning"]["status"], "skipped")
+        # Explicit AI planning via /plan/generate still requires a configured planner
         pid = dp.register_project(self.wd)["id"]
         code, data = post({"goal": "分析"}, f"/api/p/{pid}/plan/generate")
         self.assertEqual(code, 400)
@@ -110,8 +108,12 @@ class AiPlanningTest(unittest.TestCase):
         original = state.read_bytes()
         code, data = post({"name": "demo", "template": "auto"})
         self.assertEqual(code, 201)
-        self.assertEqual(data["planning"]["status"], "generated", data)
-        name = data["planning"]["name"]
+        pid = data["project"]["id"]
+        gen_url = f"/api/p/{pid}/plan/generate"
+        code, gen = post({"force": False}, gen_url)
+        self.assertEqual(code, 200, gen)
+        self.assertEqual(gen["status"], "generated", gen)
+        name = gen["name"]
         self.assertEqual(name, "plans/AI-PLAN.md")
         text = (self.wd / name).read_text()
         self.assertIn("进行中", text)
@@ -125,10 +127,10 @@ class AiPlanningTest(unittest.TestCase):
         for evidence in ["def find()", "test_find", "stage1 PASS", "空状态验收", "[ ] 高亮"]:
             self.assertIn(evidence, prompt)
         self.assertNotIn("omitme", prompt)
-        self.assertEqual(post({"path": str(self.wd)})[1]["planning"]["status"], "reused")
+        self.assertEqual(post({"force": False}, gen_url)[1]["status"], "reused")
         self.assertFalse((self.calls / "codex-1.prompt.txt").exists())
         (self.wd / "app.py").write_text("def find(): return 1")
-        self.assertEqual(post({"path": str(self.wd)})[1]["planning"]["name"], name)
+        self.assertEqual(post({"force": False}, gen_url)[1]["name"], name)
         self.assertIn("return 1", (self.calls / "codex-1.prompt.txt").read_text())
 
     def test_goal_and_empty_folder_and_claude(self):
@@ -136,15 +138,17 @@ class AiPlanningTest(unittest.TestCase):
         post = self.server()
         code, data = post({"name": "empty", "init_git": False})
         self.assertEqual(code, 201)
-        self.assertEqual(data["planning"]["status"], "empty")
+        path = "/api/p/" + data["project"]["id"] + "/plan/generate"
+        code, empty_res = post({"force": False}, path)
+        self.assertEqual(code, 200)
+        self.assertEqual(empty_res["status"], "empty")
         self.assertFalse(self.calls.exists())
         self.reply(json.dumps({**REPLY, "status": "not_started", "completed": []}))
-        path = "/api/p/" + data["project"]["id"] + "/plan/generate"
-        result = post({"goal": "启动搜索项目"}, path)[1]
+        result = post({"goal": "启动搜索项目", "force": False}, path)[1]
         self.assertEqual(result["progress"], "待启动")
         self.assertEqual(result["name"], "PLAN.md")
         self.assertIn("启动搜索项目", (self.calls / "claude-0.prompt.txt").read_text())
-        self.assertEqual(post({"path": str(self.root / "empty")})[1]["planning"]["status"], "reused")
+        self.assertEqual(post({"force": False}, path)[1]["status"], "reused")
 
     def test_invalid_output_lock_and_user_changes(self):
         dp.register_project(self.wd)

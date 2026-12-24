@@ -263,9 +263,19 @@
       : active.length ? CN[active[0]] + "执行中" : state.pending?.role ? "等待转交" : "准备下一步";
     const allNonStreaming = active.length > 0
       && active.every(r => isNonStreaming(slots[r]?.start, !stale && sample?.processes?.[r]));
+    const curStage = Number(state.stage || 1);
+    let activeRound = 0;
+    for (const r of roles) {
+      const sl = slots[r];
+      if (sl && sl.start && !sl.finish && sl.start.kind !== "say") {
+        const stg = Number(sl.start.stage || curStage);
+        if (stg === curStage) activeRound = Math.max(activeRound, Number(sl.start.round || 1));
+      }
+    }
+    const dispRound = activeRound || Number(state.round || 1);
     setText("monitor-phase", phase);
     setText("monitor-elapsed", started ? "本次 " + fmtClock(now - started) : "");
-    setText("monitor-round", "第 " + (state.round || 1) + " 轮");
+    setText("monitor-round", "第 " + dispRound + " 轮");
     setText("monitor-count", (calls === 0 && allNonStreaming) ? "后台执行中" : "工具调用 " + calls + " 次");
     for (const role of roles) renderRole(role, now, stale);
   }

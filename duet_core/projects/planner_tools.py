@@ -91,7 +91,7 @@ def planner_command(cli: str) -> list[str]:
     return []
 
 
-def create_planner(cli: str, model: str, temp: Path) -> Agent:
+def create_planner(cli: str, model: str, temp: Path, timeout: int = 600) -> Agent:
     tool = PLANNER_TOOLS[cli]
     prefix = planner_command(cli)
     if not prefix:
@@ -100,8 +100,9 @@ def create_planner(cli: str, model: str, temp: Path) -> Agent:
         "bin": prefix[0], "model": "" if tool.configured_model else model,
         "args": list(tool.args), "env": {"PATH": search_path()},
     }
+    timeout = max(1, int(timeout or 600))
     if cli in ADAPTERS:
-        return ADAPTERS[cli]("planner", spec, temp, temp, 180)
-    agent = TextPlanner("planner", spec, temp, temp, 180, prefix=prefix)
+        return ADAPTERS[cli]("planner", spec, temp, temp, timeout)
+    agent = TextPlanner("planner", spec, temp, temp, timeout, prefix=prefix)
     agent.cli = cli
     return agent
