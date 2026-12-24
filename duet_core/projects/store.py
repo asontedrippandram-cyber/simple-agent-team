@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -15,10 +16,12 @@ from pathlib import Path
 from ..adapters import ADAPTERS
 from ..common import TOOL_DIR
 from ..gitops import exclude_from_git
+from ..locking import read_lock
+from .planner_tools import CONFIGURED_MODEL, PLANNER_TOOLS, planner_command
 
-ROUND_FILE_RE = re.compile(r"^(P\d+-)?R\d{2}-[a-z-]+(-\d+)?(\.in)?\.md$")
+ROUND_FILE_RE = re.compile(r"^(P\d+-)?R\d{2,}-[a-z-]+(-\d+)?(\.in)?\.md$")
 
-PROJ_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+PROJ_NAME_RE = re.compile(r"^[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{0,63}$")
 
 HIST_ID_RE = re.compile(r"^[0-9]{8}-[0-9]{6}(?:-\d+)?$")
 
@@ -70,6 +73,7 @@ def load_settings() -> dict:
             "roots": [str((Path.home() / "workspaces").expanduser())],
             "default_impl": "claude",
             "default_verify": "codex",
+            "planner": None,
             "notifications": True,
             "recent_models": {},
             "model_options": {},
@@ -92,6 +96,20 @@ def load_settings() -> dict:
         return default
 
 
+def validate_planner(value) -> dict:
+    cli = value.get("cli") if isinstance(value, dict) else None
+    if not isinstance(cli, str) or cli not in PLANNER_TOOLS:
+        raise StoreError(400, "请先在全局设置中配置项目分析模型")
+    model = value.get("model")
+    if not isinstance(model, str) or not re.fullmatch(r"[^\s\x00-\x1f-][^\s\x00-\x1f]{0,199}", model.strip()):
+        raise StoreError(400, "请指定项目分析使用的模型 ID")
+    if PLANNER_TOOLS[cli].configured_model != (model.strip() == CONFIGURED_MODEL):
+        raise StoreError(400, "模型选项与当前工具不匹配，请重新选择")
+    if not planner_command(cli):
+        raise StoreError(400, f"找不到 {PLANNER_TOOLS[cli].label}，请重新扫描并选择本机 AI 工具")
+    return {"cli": cli, "model": model.strip()}
+
+
 def save_settings(body: dict) -> dict:
     with _store_lock:
         cur = load_settings()
@@ -105,6 +123,8 @@ def save_settings(body: dict) -> dict:
                 if body[k] not in ADAPTERS:
                     raise StoreError(400, f"不支持的默认 CLI：{body[k]}")
                 cur[k] = body[k]
+        if "planner" in body:
+            cur["planner"] = validate_planner(body["planner"])
         if "notifications" in body:
             cur["notifications"] = bool(body["notifications"])
         if "model_options" in body:
@@ -186,14 +206,80 @@ def register_project(path: Path, allow_outside_roots: bool = False) -> dict:
         return dict(entry)
 
 
-def unregister_project(pid: str) -> bool:
-    """从项目注册表移除指定项目（不删除磁盘上的任何文件）。"""
+def planning_record(wd: Path) -> dict:
+    pid = project_id_for(wd)
+    return next((p.get("ai_plan") or {} for p in load_projects() if p.get("id") == pid), {})
+
+
+def record_ai_plan(wd: Path, record: dict) -> None:
     with _store_lock:
         items = load_projects()
-        kept = [x for x in items if x.get("id") != pid]
-        if len(kept) == len(items):
+        for entry in items:
+            if entry.get("id") == project_id_for(wd):
+                entry["ai_plan"] = record
+                _save_projects(items)
+                return
+
+
+def project_directory_id(path: Path) -> str:
+    """Bind the confirmation to the directory shown in the project list."""
+    try:
+        st = path.stat()
+    except OSError:
+        return ""
+    return f"{st.st_dev}:{st.st_ino}"
+
+
+def _move_to_trash(path: Path) -> None:
+    # Only native trash operations. Never fall back to recursive deletion.
+    command = ["/usr/bin/trash"] if sys.platform == "darwin" else ["/usr/bin/gio", "trash"]
+    try:
+        subprocess.run([*command, str(path)], check=True, capture_output=True, timeout=30)
+    except FileNotFoundError as e:
+        raise StoreError(501, "本机缺少系统废纸篓工具，可取消勾选，仅从列表移除项目。") from e
+    except (OSError, subprocess.SubprocessError) as e:
+        raise StoreError(409, "无法将工程移到废纸篓，请检查目录权限和占用情况。") from e
+    if path.exists() or path.is_symlink():
+        raise StoreError(409, "原目录仍然存在，已保留项目记录。")
+
+
+def _trash_project(path: Path, pid: str, directory_id: str, others: list[Path]) -> None:
+    if (not path.is_dir() or path.resolve() != path or project_id_for(path) != pid
+            or not directory_id or project_directory_id(path) != directory_id):
+        raise StoreError(409, "工程目录已变更，请刷新页面后重新确认。")
+    roots = allowed_roots()
+    protected = [*roots, Path.home().resolve(), TOOL_DIR.resolve(), duet_home()]
+    if (not is_under_roots(path, roots) or path.is_mount()
+            or any(path == p or path in p.parents for p in protected)):
+        raise StoreError(403, "该目录受保护或超出允许的项目范围，只能从列表移除。")
+    if any(path == p or path in p.parents for p in others):
+        raise StoreError(409, "该目录还包含其他已登记项目，只能从列表移除。")
+    _move_to_trash(path)
+
+
+def unregister_project(pid: str, *, directory_id: str | None = None,
+                       extra_paths: dict[str, Path] | None = None) -> bool:
+    """Default to registry removal only. Resolve disk targets exclusively on the server."""
+    with _store_lock:
+        items = load_projects()
+        extra = extra_paths or {}
+        entry = next((x for x in items if x.get("id") == pid), None)
+        if not entry and pid not in extra:
             return False
-        _save_projects(kept)
+        path = Path(entry["path"]) if entry else extra[pid]
+        if read_lock(path / ".duet"):
+            raise StoreError(409, "项目正在运行，请先停止任务。")
+        kept = [x for x in items if x.get("id") != pid]
+        if directory_id is not None:
+            others = [Path(x["path"]).resolve() for x in kept]
+            others.extend(p for key, p in extra.items() if key != pid)
+            _trash_project(path, pid, directory_id, others)
+        if entry:
+            try:
+                _save_projects(kept)
+            except OSError as e:
+                msg = "工程已移到废纸篓，但项目列表保存失败。" if directory_id else "项目列表保存失败。"
+                raise StoreError(500, msg) from e
         return True
 
 
@@ -208,7 +294,7 @@ def is_git_repo(workdir: Path) -> bool:
 def create_project(body: dict) -> dict:
     name = str(body.get("name") or "").strip()
     if not name or not PROJ_NAME_RE.match(name) or ".." in name:
-        raise StoreError(400, "项目名称非法（仅支持字母、数字、点、下划线和短横线）")
+        raise StoreError(400, "项目名称非法（仅支持汉字、字母、数字、点、下划线和短横线）")
     roots = allowed_roots()
     root_arg = body.get("root")
     if root_arg:
@@ -221,11 +307,14 @@ def create_project(body: dict) -> dict:
     target = (root / name).resolve()
     if target.parent != root:
         raise StoreError(400, "非法项目路径")
+    tpl = str(body.get("template") or "").strip()
     if target.exists():
+        if tpl == "auto" and target.is_dir() and not (root / name).is_symlink():
+            # Existing directories must never get a template, git add or initial commit.
+            return register_project(target)
         raise StoreError(409, f"目录已存在：{name}")
     target.mkdir(parents=True, exist_ok=False)
 
-    tpl = str(body.get("template") or "").strip()
     if tpl == "cron-next":
         src = TOOL_DIR / "topics" / "cron-next" / "PLAN.md"
         if not src.is_file():
@@ -235,7 +324,7 @@ def create_project(body: dict) -> dict:
         (target / "PLAN.md").write_text(BLANK_PLAN, encoding="utf-8")
     elif tpl == "multistage":
         (target / "PLAN.md").write_text(MULTISTAGE_PLAN, encoding="utf-8")
-    elif tpl:
+    elif tpl and tpl != "auto":
         raise StoreError(400, f"未知模板：{tpl}")
 
     if body.get("init_git", True):
@@ -243,20 +332,39 @@ def create_project(body: dict) -> dict:
     return register_project(target, allow_outside_roots=True)
 
 
+def _git_err(e: Exception) -> StoreError:
+    if isinstance(e, subprocess.CalledProcessError):
+        detail = ((e.stderr or "") + "\n" + (e.stdout or "")).strip()
+        return StoreError(500, f"Git 操作失败：{detail or e}")
+    if isinstance(e, subprocess.TimeoutExpired):
+        return StoreError(500, "Git 操作超时，请检查是否存在 .git/index.lock 或缓慢的 git hook")
+    return StoreError(500, f"Git 操作失败：{e}")
+
+
 def git_init_repo(workdir: Path) -> dict:
-    if not is_git_repo(workdir):
-        subprocess.run(["git", "init", "-q"], cwd=workdir, check=True, capture_output=True, timeout=10)
-    if not any(p.name != ".git" for p in workdir.iterdir()):
-        (workdir / ".gitkeep").write_text("", encoding="utf-8")
-    subprocess.run(["git", "add", "-A"], cwd=workdir, check=True, capture_output=True, timeout=10)
-    r = subprocess.run(
-        ["git", "-c", "user.name=duet", "-c", "user.email=duet@local", "commit", "-qm", "init"],
-        cwd=workdir,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    exclude_from_git(workdir)
+    try:
+        if not is_git_repo(workdir):
+            subprocess.run(["git", "init", "-q"], cwd=workdir, check=True, capture_output=True, text=True, timeout=10)
+        exclude_from_git(workdir)
+        if not any(p.name not in (".git", ".duet") for p in workdir.iterdir()):
+            (workdir / ".gitkeep").write_text("", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=workdir, check=True, capture_output=True, text=True, timeout=10)
+        subprocess.run(
+            ["git", "rm", "-rf", "--cached", "--ignore-unmatch", ".duet"],
+            cwd=workdir,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        r = subprocess.run(
+            ["git", "-c", "user.name=duet", "-c", "user.email=duet@local", "commit", "-qm", "init"],
+            cwd=workdir,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        raise _git_err(e) from e
     return {"ok": True, "git": True, "committed": r.returncode == 0}
 
 
@@ -286,23 +394,42 @@ def git_quick_commit(workdir: Path, message: str = "checkpoint before duet") -> 
         raise StoreError(400, "当前目录不是 git 仓库")
     exclude_from_git(workdir)
     commits, details = 0, []
-    staged = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=workdir, capture_output=True, text=True, timeout=10)
-    if staged.returncode != 0:
-        ok, detail = _git_commit(workdir, "checkpoint: staged changes before duet")
-        if ok:
-            commits += 1
-        elif "nothing to commit" not in detail.lower():
-            details.append(detail)
-    dirty = subprocess.run(
-        ["git", "status", "--porcelain"], cwd=workdir, capture_output=True, text=True, timeout=10
-    ).stdout.strip()
-    if dirty:
-        subprocess.run(["git", "add", "-A"], cwd=workdir, check=True, capture_output=True, timeout=10)
-        ok, detail = _git_commit(workdir, message)
-        if ok:
-            commits += 1
-        else:
-            details.append(detail)
+    try:
+        subprocess.run(
+            ["git", "rm", "-rf", "--cached", "--ignore-unmatch", ".duet"],
+            cwd=workdir,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        staged = subprocess.run(
+            ["git", "diff", "--cached", "--quiet"], cwd=workdir, capture_output=True, text=True, timeout=10
+        )
+        if staged.returncode != 0:
+            ok, detail = _git_commit(workdir, "checkpoint: staged changes before duet")
+            if ok:
+                commits += 1
+            elif "nothing to commit" not in detail.lower():
+                details.append(detail)
+        dirty = subprocess.run(
+            ["git", "status", "--porcelain"], cwd=workdir, capture_output=True, text=True, timeout=10
+        ).stdout.strip()
+        if dirty:
+            subprocess.run(["git", "add", "-A"], cwd=workdir, check=True, capture_output=True, text=True, timeout=10)
+            subprocess.run(
+                ["git", "rm", "-rf", "--cached", "--ignore-unmatch", ".duet"],
+                cwd=workdir,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            ok, detail = _git_commit(workdir, message)
+            if ok:
+                commits += 1
+            elif "nothing to commit" not in detail.lower():
+                details.append(detail)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise _git_err(e) from e
     return {"ok": True, "committed": commits > 0, "commits": commits, "detail": "\n".join(details)}
 
 
@@ -320,8 +447,17 @@ def list_dirs(root_arg: str = "", rel: str = "") -> dict:
     if not is_under_roots(cur, [root]):
         raise StoreError(403, "路径越界")
     dirs = []
-    if cur.is_dir():
+    error = ""
+    try:
         for p in sorted(cur.iterdir(), key=lambda x: x.name.lower()):
-            if p.is_dir() and not p.name.startswith("."):
-                dirs.append({"name": p.name, "path": str(p), "is_git": (p / ".git").exists()})
-    return {"root": str(root), "rel": rel, "path": str(cur), "roots": [str(r) for r in roots], "dirs": dirs}
+            if p.name.startswith(".") or not p.is_dir():
+                continue
+            target = p.resolve() if p.is_symlink() else p
+            if target == p or is_under_roots(target, [root]):
+                dirs.append({"name": p.name, "path": str(target), "is_git": (target / ".git").exists()})
+    except (FileNotFoundError, NotADirectoryError):
+        error = "目录不存在，请选择其他目录。"
+    except OSError:
+        error = "无法读取目录，请检查访问权限。"
+    return {"root": str(root), "rel": rel, "path": str(cur), "roots": [str(r) for r in roots],
+            "dirs": dirs, "unavailable": error}

@@ -1,0 +1,247 @@
+:root {
+  color-scheme: light;
+  --primary: var(--accent);
+  --primary-hover: var(--accent-hover);
+  --bg: #faf9f5;
+  --sidebar-bg: #f3f1ea;
+  --surface: #ffffff;
+  --surface-2: #f0ede5;
+  --surface-hover: #e8e4da;
+  --code-bg: #f6f4ee;
+  --border: #e5e2d9;
+  --border-strong: #d3cec0;
+  --text: #141413;
+  --text-2: #3d3929;
+  --muted: #706c60;
+  --accent: #c45a38;
+  --accent-brand: #d97757;
+  --accent-hover: #ae4d2e;
+  --accent-soft: rgba(217, 119, 87, 0.12);
+  --btn-primary-fg: #faf9f5;
+  --pass-bg: #eaf3ec; --pass-fg: #266447;
+  --fail-bg: #fbeceb; --fail-fg: #b33a2e;
+  --block-bg: #fbf1df; --block-fg: #9a5b13;
+  --ready-bg: #edeae1; --ready-fg: #4d493f;
+  --shadow-xs: 0 1px 2px rgba(20, 20, 19, 0.04);
+  --shadow-sm: 0 2px 10px rgba(20, 20, 19, 0.06), 0 1px 2px rgba(20, 20, 19, 0.04);
+  --shadow: 0 18px 42px rgba(20, 20, 19, 0.14), 0 2px 8px rgba(20, 20, 19, 0.06);
+  --backdrop: rgba(20, 19, 17, 0.36);
+  --font-serif: "Tiempos Text", "Iowan Old Style", "New York", "Source Serif 4", "Bitstream Charter", "Songti SC", "Noto Serif CJK SC", Georgia, Cambria, serif;
+  --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, "DejaVu Sans Mono", monospace;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --primary: #c96442;
+  --primary-hover: #d97757;
+  --bg: #262624;
+  --sidebar-bg: #1f1e1d;
+  --surface: #30302e;
+  --surface-2: #3a3936;
+  --surface-hover: #44433f;
+  --code-bg: #201f1d;
+  --border: #3f3e39;
+  --border-strong: #55534c;
+  --text: #eceae3;
+  --text-2: #d4d0c5;
+  --muted: #9f9c91;
+  --accent: #d97757;
+  --accent-brand: #de8567;
+  --accent-hover: #e48d70;
+  --accent-soft: rgba(217, 119, 87, 0.17);
+  --btn-primary-fg: #faf9f5;
+  --pass-bg: rgba(77, 163, 114, 0.16); --pass-fg: #82d6a4;
+  --fail-bg: rgba(217, 95, 84, 0.18); --fail-fg: #f29288;
+  --block-bg: rgba(224, 166, 74, 0.16); --block-fg: #f0c070;
+  --ready-bg: #3b3a36; --ready-fg: #d5d1c7;
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --shadow-sm: 0 4px 14px rgba(0, 0, 0, 0.30);
+  --shadow: 0 18px 46px rgba(0, 0, 0, 0.54);
+  --backdrop: rgba(12, 11, 10, 0.62);
+}
+
+/* 双燕逐星 · porcelain and midnight */
+:root[data-skin="swifts"] {
+  --bg: #f6f7fc;
+  --sidebar-bg: #fefeff;
+  --surface: #fff;
+  --surface-2: #eff1fa;
+  --surface-hover: #e9ebf8;
+  --code-bg: #f8f9fe;
+  --border: #e0e3f0;
+  --border-strong: #c4c9df;
+  --text: #202344;
+  --text-2: #404563;
+  --muted: #676e8b;
+  --accent: #5140d7;
+  --accent-brand: #6352ed;
+  --accent-hover: #4030be;
+  --accent-soft: #eeecff;
+  --btn-primary-fg: #fff;
+  --pass-bg: #e1f6ef; --pass-fg: #107053;
+  --fail-bg: #ffeaed; --fail-fg: #b72f4c;
+  --block-bg: #fff1d5; --block-fg: #8b5500;
+  --ready-bg: #eef0f7; --ready-fg: #5c6481;
+  --backdrop: #13143a55;
+  --shadow-xs: 0 1px 3px #23235f08;
+  --shadow-sm: 0 4px 14px #24255e0a, 0 1px 3px #24255e06;
+  --shadow: 0 22px 60px #20225326, 0 2px 6px #2022530a;
+  --font-serif: var(--font-sans);
+  --star: #ffa800;
+  --lead: #292959;
+  --reply: #6553f0;
+  --sky: #e9e9ff;
+  --horizon: #f8e5dc;
+  --ridge: #9897e0;
+  --orbit: #9184dd;
+  --action-shadow: 0 3px 7px #5246d52b, inset 0 1px #ffffff30;
+}
+:root[data-skin="swifts"][data-theme="dark"] {
+  --bg: #101225;
+  --sidebar-bg: #15172e;
+  --surface: #1b1e38;
+  --surface-2: #242845;
+  --surface-hover: #2c3051;
+  --code-bg: #14172e;
+  --border: #2e3353;
+  --border-strong: #474d73;
+  --text: #f5f4ff;
+  --text-2: #d4d7ef;
+  --muted: #a6adcc;
+  --accent: #b6abff;
+  --accent-brand: #9687ff;
+  --accent-hover: #ccc5ff;
+  --accent-soft: #302b59;
+  --primary: #6855e7;
+  --primary-hover: #745fea;
+  --pass-bg: #173b39; --pass-fg: #6ce0b9;
+  --fail-bg: #482439; --fail-fg: #ff9bab;
+  --block-bg: #443325; --block-fg: #ffcd77;
+  --ready-bg: #2b2f4c; --ready-fg: #c2c7e4;
+  --backdrop: #06081aaa;
+  --shadow-xs: 0 1px 3px #04051526;
+  --shadow-sm: 0 5px 14px #07081824, inset 0 1px #ffffff05;
+  --shadow: 0 24px 64px #03041488;
+  --star: #ffd263;
+  --lead: #d1d2ff;
+  --reply: #998aff;
+  --sky: #282857;
+  --horizon: #503e72;
+  --ridge: #8f85ec;
+  --orbit: #bbb2ff;
+  --action-shadow: 0 4px 15px #5040f235, inset 0 1px #ffffff2e;
+}
+
+/* Native radio groups keep arrow-key navigation and announce the current choice. */
+#sidebar > * { flex-shrink: 0; }
+#appearance { padding: 12px 3px 11px; }
+#appearance fieldset { display: flex; padding: 0; margin: 0; gap: 8px; border: 0; min-width: 0; }
+#appearance legend { padding: 0; margin-bottom: 9px; font-size: 12px; color: var(--muted); font-weight: 600; }
+#appearance label { flex: 1; min-width: 0; position: relative; cursor: pointer; }
+#appearance input { position: absolute; inset: 0; opacity: 0; margin: 0; width: 100%; height: 100%; z-index: 1; cursor: pointer; }
+#appearance label > span {
+  display: flex; align-items: center; justify-content: center; gap: 4px;
+  color: var(--muted); font-size: 12px; border-radius: 7px; white-space: nowrap;
+}
+#appearance input:checked + span { color: var(--accent); font-weight: 600; }
+#appearance input:focus-visible + span { outline: 2px solid var(--accent-brand); outline-offset: 2px; }
+#appearance input:hover + span { color: var(--text); }
+.skins span { flex-direction: column; padding: 2px; }
+.mini-ui {
+  --tint: #cd714e; --page: #fffdf8; --rail: #e9dfd1; --line: #dfd5c7;
+  display: block; width: 100%; height: 44px; position: relative; border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: linear-gradient(90deg, var(--rail) 23%, var(--page) 23%);
+}
+.mini-ui.swifts { --tint: #6952ed; --page: #f3f4ff; --rail: #d9dbfc; --line: #cac9eb; }
+[data-theme="dark"] .mini-ui.warm { --page: #383431; --rail: #24221f; --line: #6b615a; --tint: #e68d71; }
+[data-theme="dark"] .mini-ui.swifts { --page: #252849; --rail: #141634; --line: #565886; --tint: #9788ff; }
+.mini-ui::before, .mini-ui::after { content: ""; position: absolute; border-radius: 3px; }
+.mini-ui::before { left: 32%; top: 20%; background: var(--tint); width: 34%; height: 5px; }
+.mini-ui::after { left: 32%; inset-block-start: 47%; width: 56%; height: 3px; background: var(--line); box-shadow: 0 7px var(--line); }
+.skins input:checked + span i { outline: 2px solid var(--accent-brand); outline-offset: 1px; }
+#appearance .modes { margin-top: 11px; border-radius: 10px; background: var(--surface-2); gap: 1px; padding: 3px; }
+.modes span { min-height: 30px; }
+.modes input:checked + span { background: var(--surface); box-shadow: var(--shadow-xs); }
+.modes svg, #welcome button svg { width: 15px; height: 15px; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; fill: none; }
+.swift-only { display: none; }
+[data-skin="swifts"] .swift-only { display: revert; }
+
+/* The two swifts share a silhouette with the logo. Color distinguishes their work. */
+[data-skin="swifts"] #sidebar { width: 218px; padding: 20px 14px 14px; gap: 5px; }
+[data-skin="swifts"] .nav-brand { padding: 3px 10px 26px; gap: 12px; }
+[data-skin="swifts"] .brand-mark { width: 40px; height: 40px; }
+[data-skin="swifts"] .brand-name { font-size: 17px; letter-spacing: .055em; font-weight: 700; }
+[data-skin="swifts"] .brand-sub { margin-top: 3px; letter-spacing: .24em; font-size: 10px; }
+[data-skin="swifts"] .nav-item {
+  padding: 10px 14px; gap: 13px; font-size: 14px; color: var(--text-2); box-shadow: none;
+}
+[data-skin="swifts"] .nav-item svg { width: 19px; height: 19px; }
+[data-skin="swifts"] .nav-item.active, [data-skin="swifts"] .nav-item.active:hover {
+  background: var(--accent-soft); color: var(--accent); border-color: transparent;
+}
+[data-skin="swifts"] .nav-item.active::after {
+  content: ""; margin-left: auto; width: 12px; height: 12px; background: var(--star);
+  clip-path: polygon(50% 0, 64% 36%, 100% 50%, 64% 64%, 50% 100%, 36% 64%, 0 50%, 36% 36%);
+}
+[data-skin="swifts"] .nav-foot { padding: 14px 6px 2px; }
+[data-skin="swifts"] header { padding: 13px 24px; background: var(--surface); }
+[data-skin="swifts"] .proj-name { font-size: 14px; }
+[data-skin="swifts"] .sep { margin: 0 2px; }
+.proj-name, .plan-name, .agents-pair, .meta-chip {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+[data-skin="swifts"] button.primary { box-shadow: var(--action-shadow); }
+[data-skin="swifts"] button.primary:disabled { box-shadow: none; }
+[data-skin="swifts"] :is(.panel-card, .help-card, .form-section, .card:not(.selected)) {
+  box-shadow: var(--shadow-sm);
+}
+[data-skin="swifts"] :is(.panel-card, .help-card, .form-section) { border-radius: 16px; }
+[data-skin="swifts"] .view-head h2 { font-weight: 650; }
+[data-skin="swifts"] .pane-title { font-size: 13px; padding: 12px 18px; color: var(--text-2); }
+[data-skin="swifts"] .card[data-role="implementer"] { --role: var(--lead); }
+[data-skin="swifts"] .card[data-role="verifier"] { --role: var(--reply); }
+[data-skin="swifts"] .card[data-role] .card-title::before {
+  content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 8px;
+  background: var(--role); border-radius: 50%; vertical-align: .05em;
+}
+[data-skin="swifts"] .plans-bar, [data-skin="swifts"] .tabs-bar { background: var(--surface); }
+[data-skin="swifts"] .tab-btn { padding-block: 13px; }
+[data-skin="swifts"] :is(.help-toc-btn, .plan-item).active {
+  color: var(--accent); background: var(--accent-soft); border-color: transparent; box-shadow: none;
+}
+[data-skin="swifts"] .plans-editor { font-family: var(--font-mono); line-height: 1.7; padding: 18px; border-radius: 0; }
+[data-skin="swifts"] .drop-zone { background: var(--accent-soft); color: var(--accent); }
+[data-skin="swifts"] .drop-zone.dragover { border-style: solid; box-shadow: 0 0 0 3px var(--accent-soft); }
+[data-skin="swifts"] dialog { padding: 23px; }
+[data-skin="swifts"] dialog h3 { margin-bottom: 18px; }
+[data-skin="swifts"] .form-section h3 { font-size: 16px; }
+[data-skin="swifts"] .pill { font-weight: 500; }
+[data-skin="swifts"] .empty-hint { font-size: 14px; }
+.panel-card strong, .stage-toggle, .help-content, .plan-item, .banner-title { overflow-wrap: anywhere; }
+.panel-card, .help-content, .plan-item, .card, .card-top { min-width: 0; }
+
+
+@media (max-height: 620px) {
+  #appearance .mini-ui { display: none; }
+  #appearance .skins input:checked + span { background: var(--accent-soft); }
+  #appearance .skins span { min-height: 30px; }
+  #appearance legend { margin-bottom: 4px; }
+  [data-skin="swifts"] #sidebar { gap: 2px; padding-top: 10px; }
+  [data-skin="swifts"] .nav-brand { padding-bottom: 10px; }
+  [data-skin="swifts"] .nav-item { padding-block: 7px; }
+}
+@media (max-width: 640px) {
+  [data-skin="swifts"] header { padding: 10px 14px; }
+  .help-content, .help-card, .form-section, [data-skin="swifts"] dialog { padding: 16px; }
+  .help-card { overflow-x: auto; }
+  .plans-bar { padding: 9px 12px; }
+  .stage-step, .plan-name, .proj-name, .agents-pair { max-width: 100%; }
+  .stage-step { white-space: normal; overflow-wrap: anywhere; }
+  .cards { grid-template-columns: minmax(0, 1fr); }
+  .banner-inline input, .banner-inline textarea { min-width: min(180px, 100%); }
+  .wiz-step { padding: 6px 3px; font-size: 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}

@@ -8,12 +8,14 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
 
 from ..adapters import ADAPTERS, CLI_DEFAULT_ARGS
-from ..common import CN, ROLES
+from ..common import CN, ROLES, safe_is_dir, search_path, which
+from .planner_tools import CONFIGURED_MODEL, PLANNER_TOOLS, app_dirs, planner_command
 from .store import is_git_repo, load_settings
 
 PERMISSION_PRESETS = {
@@ -34,6 +36,14 @@ PRESET_INFO = {
     for cli in PERMISSION_PRESETS
 }
 
+EFFORT_LEVELS = {
+    "agy": ["none", "low", "medium", "high", "xhigh", "max"],
+    "claude": ["low", "medium", "high", "xhigh", "max"],
+    "codex": ["low", "medium", "high", "xhigh", "max"],
+    "opencode": ["low", "medium", "high", "max"],
+    "gemini": [],
+}
+
 KNOWN_CLI_ORDER = tuple(ADAPTERS.keys())
 
 OTHER_CODING_CLIS = ("aider", "qwen", "goose", "cline", "amp", "droid", "kimi")
@@ -49,12 +59,26 @@ ENV_CACHE_MAX_ENTRIES = 16
 # ──────────────────────── 环境检测 & 动态模型发现 ────────────────────────
 
 
-def _add_model(items: list[dict], seen: set[str], mid: str, label: str = "", detail: str = "", source: str = "") -> None:
+def _add_model(
+    items: list[dict],
+    seen: set[str],
+    mid: str,
+    label: str = "",
+    detail: str = "",
+    source: str = "",
+    efforts: list[str] | None = None,
+    default_effort: str = "",
+) -> None:
     s = str(mid or "").strip()
     if not s or s in seen:
         return
     seen.add(s)
-    items.append({"id": s, "label": label or s, "detail": detail, "source": source})
+    entry: dict = {"id": s, "label": label or s, "detail": detail, "source": source}
+    if efforts:
+        entry["efforts"] = list(efforts)
+    if default_effort:
+        entry["default_effort"] = default_effort
+    items.append(entry)
 
 
 def _read_json_safe(p: Path) -> dict | None:
@@ -164,7 +188,31 @@ def discover_models_codex(workdir: Path | None = None) -> tuple[str, list[dict]]
             if m.get("visibility") == "hide" and slug != default_model:
                 continue
             disp = str(m.get("display_name") or slug).strip()
-            _add_model(items, seen, slug, disp, str(m.get("description") or "")[:60], "codex-cache")
+            sup_efforts = [
+                str(x.get("effort") or "").strip()
+                for x in (m.get("supported_reasoning_levels") or [])
+                if isinstance(x, dict) and x.get("effort")
+            ]
+            def_eff = str(m.get("default_reasoning_level") or "").strip()
+            if slug in seen:
+                for ex in items:
+                    if ex["id"] == slug:
+                        if sup_efforts and not ex.get("efforts"):
+                            ex["efforts"] = sup_efforts
+                        if def_eff and not ex.get("default_effort"):
+                            ex["default_effort"] = def_eff
+                        break
+            else:
+                _add_model(
+                    items,
+                    seen,
+                    slug,
+                    disp,
+                    str(m.get("description") or "")[:60],
+                    "codex-cache",
+                    efforts=sup_efforts,
+                    default_effort=def_eff,
+                )
     return default_model, items
 
 
@@ -178,7 +226,13 @@ def discover_models_agy(resolved_bin: str = "") -> tuple[str, list[dict]]:
         default_model = st["model"].strip()
     if resolved_bin and not os.path.basename(resolved_bin).startswith("fake-"):
         try:
-            r = subprocess.run([resolved_bin, "models"], capture_output=True, text=True, timeout=8)
+            r = subprocess.run(
+                [resolved_bin, "models"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                env={**os.environ, "PATH": search_path()},
+            )
             for raw in (r.stdout or "").splitlines():
                 if "\t" in raw:
                     mid, disp = raw.split("\t", 1)
@@ -218,7 +272,13 @@ def discover_models_opencode(resolved_bin: str = "") -> tuple[str, list[dict]]:
                         _add_model(items, seen, full_id, lbl, f"provider:{pname}", "opencode-config")
     if resolved_bin and not os.path.basename(resolved_bin).startswith("fake-"):
         try:
-            r = subprocess.run([resolved_bin, "models"], capture_output=True, text=True, timeout=8)
+            r = subprocess.run(
+                [resolved_bin, "models"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                env={**os.environ, "PATH": search_path()},
+            )
             for raw in (r.stdout or "").splitlines():
                 ln = raw.strip()
                 if ln and "/" in ln and " " not in ln and not ln.startswith(("#", "[", "Fetching")):
@@ -255,17 +315,17 @@ def discover_agent_models(cli: str, resolved_bin: str = "", workdir: Path | None
 
 
 def _probe_binary(bin_name: str) -> dict:
-    resolved = None
-    if os.path.sep in bin_name:
-        p = Path(bin_name).expanduser()
-        if p.is_file() and os.access(p, os.X_OK):
-            resolved = os.path.abspath(str(p))
-    else:
-        resolved = shutil.which(bin_name)
+    resolved = which(bin_name)
     if not resolved:
         return {"found": False, "path": "", "version": "", "error": f"未找到可执行文件：{bin_name}"}
     try:
-        r = subprocess.run([resolved, "--version"], capture_output=True, text=True, timeout=5)
+        r = subprocess.run(
+            [resolved, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env={**os.environ, "PATH": search_path()},
+        )
         out = (r.stdout or r.stderr or "").strip().splitlines()
         ver = out[0][:120] if out else ""
         if r.returncode != 0 and not ver:
@@ -293,6 +353,68 @@ def _overlay_user_models(res: dict) -> dict:
     return out
 
 
+def _planner_probe(prefix: list[str], *flags: str) -> str:
+    result = subprocess.run(
+        [*prefix, *flags], stdin=subprocess.DEVNULL, capture_output=True, timeout=6, encoding="utf-8",
+        errors="replace", env={**os.environ, "PATH": search_path(), "NO_COLOR": "1"}, cwd=Path.home(),
+    )
+    if result.returncode:
+        return ""
+    return (result.stdout or result.stderr).strip()
+
+
+def _planner_info(cli: str) -> dict | None:
+    spec = PLANNER_TOOLS[cli]
+    prefix = planner_command(cli)
+    if not prefix:
+        return None
+    info = {"id": cli, "label": spec.label, "path": prefix[-1], "found": False}
+    try:
+        version = _planner_probe(prefix, "--version")
+        if not version:
+            return info
+        info["version"] = version.splitlines()[0][:90]
+        if spec.configured_model:
+            # dsh is also the name of an unrelated distributed shell.
+            help_text = _planner_probe(prefix, "headless", "--help") if cli == "dsh" else _planner_probe(prefix, "--help")
+            marker = "--permission-mode" if cli == "dsh" else "--prompt"
+            if marker not in help_text:
+                return info
+            default = CONFIGURED_MODEL
+            models = [{"id": default, "label": "使用工具内已配置的模型", "source": "cli"}]
+        elif cli == "codebuddy":
+            help_text = _planner_probe(prefix, "--help")
+            if "--model" not in help_text or "--print" not in help_text:
+                return info
+            match = re.search(r"--model <model>[^\n]*?supported:\s*\(([^)]+)\)", help_text, re.I)
+            default, models, seen = "", [], set()
+            for mid in match[1].split(",") if match else []:
+                _add_model(models, seen, mid.strip(), source="codebuddy-cli")
+        else:
+            default, models = discover_agent_models(cli, prefix[-1])
+            if cli == "agy":
+                default = next((m["id"] for m in models if m["label"] == default), default)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return info
+    info.update(found=True, models=models, default_model=default, configured_model=spec.configured_model)
+    return info
+
+
+def detect_planners() -> dict:
+    """Fresh global inventory, independent of individual projects' custom commands."""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(PLANNER_TOOLS)) as pool:
+        tools = [t for t in pool.map(_planner_info, PLANNER_TOOLS) if t]
+    available = {t["id"]: t for t in tools if t["found"]}
+    result = _overlay_user_models(available)
+    result["_planners"] = list(available)
+    missing = [t["label"] + "（命令行启动失败）" for t in tools if not t["found"]]
+    for app, cli in (("Gemini", "gemini"), ("Cursor", "cursor-agent"), ("Grok Bot", "grok")):
+        if cli not in available and any(safe_is_dir(root / (app + ".app")) for root in app_dirs()):
+            missing.append(app + "（仅检测到桌面应用）")
+    result["_unavailable"] = missing
+    return result
+
+
 def detect_env(cfg: dict | None = None, force: bool = False, workdir: Path | None = None) -> dict:
     """探测各 CLI 与模型。结果按（项目目录, 自定义 bin）缓存 60 秒；force=True 强制重新探测。"""
     custom_bins: dict[str, str] = {}
@@ -314,6 +436,7 @@ def detect_env(cfg: dict | None = None, force: bool = False, workdir: Path | Non
         b = custom_bins.get(cli, cli)
         info = _probe_binary(b)
         info["id"] = cli
+        info["effort_levels"] = list(EFFORT_LEVELS.get(cli, []))
         if info["found"]:
             default_m, models = discover_agent_models(cli, info["path"], workdir=workdir)
             info["default_model"] = default_m
@@ -331,7 +454,10 @@ def detect_env(cfg: dict | None = None, force: bool = False, workdir: Path | Non
     res["_agents"] = [cli for cli in KNOWN_CLI_ORDER if res[cli]["found"]]
     res["_all_adapters"] = list(KNOWN_CLI_ORDER)
     res["_presets"] = PRESET_INFO
-    res["_other_detected"] = [{"id": c, "path": shutil.which(c)} for c in OTHER_CODING_CLIS if shutil.which(c)]
+    res["_efforts"] = EFFORT_LEVELS
+    res["_other_detected"] = [
+        {"id": c, "path": p} for c in OTHER_CODING_CLIS if (p := which(c))
+    ]
     with _env_lock:  # 强制探测的结果同样写回缓存
         if len(_env_cache) >= ENV_CACHE_MAX_ENTRIES:
             oldest = min(_env_cache, key=lambda k: _env_cache[k][0])
@@ -369,7 +495,7 @@ def run_preflight(workdir: Path, cfg: dict, ping: bool = False) -> dict:
         b = cfg[role].get("bin") or cli
         info = env_info.get(cli)
         if cfg[role].get("bin"):
-            expected = os.path.abspath(str(Path(b).expanduser())) if os.path.sep in b else (shutil.which(b) or "")
+            expected = which(b) or ""
             if not info or info.get("path") != expected:
                 info = _probe_binary(b)
         if not info:
@@ -394,22 +520,23 @@ def run_preflight(workdir: Path, cfg: dict, ping: bool = False) -> dict:
         }
     )
     if ping:
-        dd = workdir / ".duet"
-        (dd / "raw").mkdir(parents=True, exist_ok=True)
-        for role in ROLES:
-            cli = cfg[role]["cli"]
-            try:
-                ag = ADAPTERS[cli](role, cfg[role], workdir, dd, 25)
-                res = ag.run("请仅回复 OK", None)
-                ok = not res.get("error") and bool((res.get("text") or "").strip())
-                checks.append(
-                    {
-                        "id": f"ping_{role}",
-                        "label": f"{CN[role]} 连通性",
-                        "level": "ok" if ok else "error",
-                        "detail": "响应正常" if ok else (res.get("error") or "空回复"),
-                    }
-                )
-            except Exception as e:  # noqa: BLE001
-                checks.append({"id": f"ping_{role}", "label": f"{CN[role]} 连通性", "level": "error", "detail": str(e)})
+        with tempfile.TemporaryDirectory(prefix="tandem-ping-") as td:
+            tmp_dd = Path(td)
+            (tmp_dd / "raw").mkdir(parents=True, exist_ok=True)
+            for role in ROLES:
+                cli = cfg[role]["cli"]
+                try:
+                    ag = ADAPTERS[cli](role, cfg[role], workdir, tmp_dd, 25)
+                    res = ag.run("请仅回复 OK", None)
+                    ok = not res.get("error") and bool((res.get("text") or "").strip())
+                    checks.append(
+                        {
+                            "id": f"ping_{role}",
+                            "label": f"{CN[role]} 连通性",
+                            "level": "ok" if ok else "error",
+                            "detail": "响应正常" if ok else (res.get("error") or "空回复"),
+                        }
+                    )
+                except Exception as e:  # noqa: BLE001
+                    checks.append({"id": f"ping_{role}", "label": f"{CN[role]} 连通性", "level": "error", "detail": str(e)})
     return {"ok": all(c["level"] != "error" for c in checks), "checks": checks, "env": env_info}

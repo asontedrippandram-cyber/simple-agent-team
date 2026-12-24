@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 
 from ..adapters import ADAPTERS
-from ..common import ROLES, TOOL_DIR
+from ..common import ROLES, TOOL_DIR, DuetError
 from ..gitops import exclude_from_git
 from ..state import load_config
 from .envdetect import PERMISSION_PRESETS
@@ -24,12 +24,14 @@ PROMPT_NAMES = (
 
 # ──────────────────────── 配置 & 提示词 ────────────────────────
 
-# 环境变量：变量名含这些字样，或值形似密钥时，接口只返回占位符而不是明文
-SECRET_KEY_RE = re.compile(r"KEY|TOKEN|SECRET|PASSW|PWD|CREDENTIAL|AUTH|PRIVATE|SIGNING|CERT", re.I)
+# 环境变量：变量名含这些字样，或值形似密钥/含 URL 凭据时，接口只返回占位符而不是明文
+SECRET_KEY_RE = re.compile(r"KEY|TOKEN|SECRET|PASSW|PWD|CREDENTIAL|AUTH|PRIVATE|SIGNING", re.I)
 
 SECRET_PREFIX_RE = re.compile(r"^(?:sk-|ghp_|gho_|github_pat_|xox[baprs]-|AKIA|AIza|eyJ[A-Za-z0-9_-]+\.)[\w.\-]*")
 
 SECRET_VALUE_RE = re.compile(r"^(?:sk-|ghp_|gho_|github_pat_|xox[baprs]-|AKIA|AIza)[\w\-]*|^[A-Za-z0-9_\-+=]{40,}$")
+
+_URL_CREDS_RE = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
 
 _PATH_LIKE_RE = re.compile(r"^(?:/|~[/\\]|\.{1,2}[/\\]|[A-Za-z]:[/\\]|https?://)")
 
@@ -44,7 +46,7 @@ def is_secret_env(key: str, value) -> bool:
     val = str(value or "").strip()
     if not val:
         return False
-    if SECRET_PREFIX_RE.search(val):
+    if SECRET_PREFIX_RE.search(val) or _URL_CREDS_RE.search(val):
         return True
     if _PATH_LIKE_RE.search(val) or val.count("/") >= 2 or val.count("\\") >= 2:
         return False
@@ -80,9 +82,13 @@ def _infer_preset(cli: str, args) -> str:
 
 def read_config(workdir: Path) -> dict:
     dd = workdir / ".duet"
-    cfg = load_config(dd)
+    try:
+        cfg = load_config(dd)
+    except DuetError as e:
+        raise StoreError(400, str(e)) from e
     checks = cfg.get("checks") if isinstance(cfg.get("checks"), list) else []
     for r in ROLES:
+        cfg[r]["effort"] = str(cfg[r].get("effort") or "").strip()
         cfg[r]["permission_preset"] = _infer_preset(cfg[r]["cli"], cfg[r].get("args"))
         cfg[r]["env"] = mask_env(cfg[r].get("env"))
     cfg["checks"] = checks
@@ -91,7 +97,10 @@ def read_config(workdir: Path) -> dict:
 
 def write_config(workdir: Path, body: dict) -> dict:
     dd = workdir / ".duet"
-    cur = load_config(dd)
+    try:
+        cur = load_config(dd)
+    except DuetError as e:
+        raise StoreError(400, str(e)) from e
     out_cfg = json.loads(json.dumps(cur))
     for r in ROLES:
         if r in body:
@@ -101,7 +110,14 @@ def write_config(workdir: Path, body: dict) -> dict:
             cli = str(spec.get("cli") or cur[r]["cli"])
             if cli not in ADAPTERS:
                 raise StoreError(400, f"不支持的 CLI：{cli}")
+            cli_changed = cli != cur[r]["cli"]
             model = str(spec.get("model") or "").strip()
+            if "effort" in spec:
+                effort = str(spec.get("effort") or "").strip()
+            else:
+                effort = "" if cli_changed else str(cur[r].get("effort") or "").strip()
+            if effort and not re.match(r"^[A-Za-z0-9_-]{1,32}$", effort):
+                raise StoreError(400, f"{r}.effort 格式非法：{effort}")
             preset = spec.get("permission_preset")
             if preset in ("standard", "full"):
                 args = PERMISSION_PRESETS[cli][preset]
@@ -111,9 +127,9 @@ def write_config(workdir: Path, body: dict) -> dict:
                     raise StoreError(400, f"{r}.args 必须为 null 或字符串数组")
                 args = a
             else:
-                args = cur[r].get("args")
-            new_role = {"cli": cli, "model": model, "args": args}
-            bin_val = spec.get("bin") if "bin" in spec else cur[r].get("bin")
+                args = None if cli_changed else cur[r].get("args")
+            new_role = {"cli": cli, "model": model, "effort": effort, "args": args}
+            bin_val = spec.get("bin") if "bin" in spec else (None if cli_changed else cur[r].get("bin"))
             if bin_val:
                 new_role["bin"] = str(bin_val).strip()
             env_val = spec.get("env") if "env" in spec else cur[r].get("env")
@@ -152,9 +168,15 @@ def write_config(workdir: Path, body: dict) -> dict:
             out_cfg[k] = val
     if "tests_dir" in body:
         td = str(body["tests_dir"] or "").strip()
-        if not td or td.startswith(("/", "\\")) or ".." in Path(td).parts:
-            raise StoreError(400, "tests_dir 必须为项目内相对路径")
-        out_cfg["tests_dir"] = td
+        parts = Path(td).parts if td else ()
+        if (
+            not td
+            or td.startswith(("/", "\\"))
+            or not parts
+            or any(p in (".", "..") or p.startswith(".") for p in parts)
+        ):
+            raise StoreError(400, "tests_dir 必须为项目内非隐藏子目录的相对路径")
+        out_cfg["tests_dir"] = Path(*parts).as_posix()
     if "checks" in body:
         cks = body["checks"]
         if not isinstance(cks, list):

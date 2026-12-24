@@ -15,7 +15,7 @@ for p in (ROOT, ROOT / "tests"):
         sys.path.insert(0, str(p))
 
 import duet_server  # noqa: E402
-from duet_testutil import FAKES, fake_script, http_req, init_fake_project, poll_status  # noqa: E402
+from duet_testutil import FAKES, SSECollector, fake_script, http_req, init_fake_project, poll_status  # noqa: E402
 
 req = http_req
 
@@ -99,6 +99,38 @@ class ServerUnitTest(unittest.TestCase):
             self.port, "POST", "/api/reset", token=self.token, body="{bad", headers={"Content-Type": "application/json"}
         )
         self.assertEqual(code, 400)
+
+    def test_live_monitor_samples_only_active_processes_without_persisting_heartbeats(self):
+        script = self.wd / "long-turn.json"
+        script.write_text(json.dumps({
+            "claude": [{"sleep": 30, "tools": ["Read main.py"]}],
+            "codex": [{"sleep": 30, "tools": ["$ run_tests"]}],
+        }))
+        os.environ["DUET_FAKE_SCRIPT"] = str(script)
+        stream = SSECollector(self.port, self.token, monitor=True).start()
+        self.addCleanup(stream.stop)
+        idle = stream.wait_for(lambda f: f["event"] == "runtime")
+        self.assertNotIn("id", idle)
+        self.assertEqual(idle["json"]["processes"], {})
+        self.assertEqual(req(self.port, "POST", "/api/run", token=self.token, body={"plan": "PLAN.md"})[0], 202)
+        event = stream.wait_for(lambda f: f["event"] == "activity" and f["json"]["tool"] == "exit 0")
+        self.assertEqual(event["json"]["detail"], "run_tests")
+        live = stream.wait_for(lambda f: f["event"] == "runtime" and len(f["json"]["processes"]) == 2
+                               and all(p["lines"] for p in f["json"]["processes"].values()))
+        self.assertNotIn("id", live)
+        self.assertTrue(live["json"]["managed"])
+        for record in live["json"]["processes"].values():
+            self.assertEqual(set(record), {"pid", "started_at", "output_at", "lines", "timeout", "streaming"})
+            self.assertGreater(record["pid"], 0)
+            self.assertGreaterEqual(record["output_at"], record["started_at"])
+            self.assertIsInstance(record["streaming"], bool)
+        self.assertEqual(req(self.port, "POST", "/api/stop", token=self.token, body={})[0], 200)
+        self._wait_status("stopped")
+        stream.wait_for(lambda f: f["event"] == "runtime" and f["json"]["ts"] > live["json"]["ts"]
+                        and not f["json"]["processes"])
+        saved = [json.loads(line) for line in (self.wd / ".duet/events.jsonl").read_text().splitlines()]
+        self.assertFalse(any(ev["type"] == "runtime" for ev in saved))
+        self.assertEqual([ev["seq"] for ev in saved], list(range(1, len(saved) + 1)))
 
     def test_one_shot_pause_and_note_and_reset(self):
         # Slow first step slightly so pause can land during bootstrap

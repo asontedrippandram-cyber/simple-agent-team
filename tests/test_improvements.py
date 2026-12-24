@@ -27,6 +27,7 @@ from duet_testutil import (  # noqa: E402
     fake_script,
     http_req,
     init_fake_project,
+    planner_cli,
     poll_status,
 )
 
@@ -231,6 +232,9 @@ class ServerAndAPIFixesTest(unittest.TestCase):
         self.assertFalse((self.wd / "plans" / "b.md").exists())
 
         # Create a second project and unregister it (files remain on disk)
+        cli = planner_cli(self.base)
+        dp.save_settings({"planner": cli.__enter__()})
+        self.addCleanup(cli.__exit__, None, None, None)
         c2, _, r2 = http_req(
             self.port,
             "POST",

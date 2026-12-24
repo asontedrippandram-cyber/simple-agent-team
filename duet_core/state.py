@@ -26,8 +26,8 @@ def _dir_lock(dd: Path) -> threading.RLock:
 
 
 DEFAULT_CONFIG = {
-    "implementer": {"cli": "claude", "model": "", "args": None},
-    "verifier": {"cli": "codex", "model": "", "args": None},
+    "implementer": {"cli": "claude", "model": "", "effort": "", "args": None},
+    "verifier": {"cli": "codex", "model": "", "effort": "", "args": None},
     "max_rounds": 5,
     "tests_dir": "acceptance_tests",
     "inline_limit": 12000,
@@ -60,16 +60,49 @@ def last_match(rx, text):
 # 结论行允许带 Markdown 装饰，如 `**VERDICT: PASS**`、"- VERDICT: FAIL"、"> VERDICT: BLOCKED"
 _LINE_PREFIX = r"^\s*[`*_>#\-\s]*"
 
+_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+
+
+class FenceTracker:
+    """CommonMark-compliant fenced code block state tracker (backticks & tildes, variable length)."""
+
+    def __init__(self) -> None:
+        self.char: str = ""
+        self.length: int = 0
+
+    @property
+    def active(self) -> bool:
+        return bool(self.char)
+
+    def feed(self, line: str) -> bool:
+        """Process one line. Returns True if the line is a fence delimiter (opening or closing)."""
+        if self.char:
+            stripped = line.lstrip()
+            if stripped.startswith(self.char * self.length):
+                rest = stripped.lstrip(self.char)
+                if not rest.strip():
+                    self.char, self.length = "", 0
+                    return True
+            return False
+        m = _FENCE_OPEN_RE.match(line)
+        if not m:
+            return False
+        marker, info = m.group(1), m.group(2)
+        if marker[0] == "`" and "`" in info:
+            # CommonMark §4.5: info strings for backtick code blocks cannot contain backticks
+            return False
+        self.char, self.length = marker[0], len(marker)
+        return True
+
 
 def _strip_fenced_code(text: str) -> str:
-    """移除围栏代码块（```...```）内容，避免代码样例或日志引用里的关键字被误判为结论行。"""
+    """移除围栏代码块（```/~~~ 及任意 >=3 长度围栏）内容，避免代码样例或日志引用里的关键字被误判为结论行。"""
     out_lines: list[str] = []
-    in_fence = False
+    fence = FenceTracker()
     for ln in (text or "").splitlines():
-        if ln.lstrip().startswith("```"):
-            in_fence = not in_fence
+        if fence.feed(ln):
             continue
-        if not in_fence:
+        if not fence.active:
             out_lines.append(ln)
     return "\n".join(out_lines)
 
@@ -125,7 +158,12 @@ def load_config(duet_dir: Path, args=None):
         cfg[role]["cli"] = cli
     f = duet_dir / "config.json"
     if f.exists():
-        user = json.loads(f.read_text(encoding="utf-8"))
+        try:
+            user = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            die(f"配置文件 {f.name} 格式损坏：{e}")
+        if not isinstance(user, dict):
+            die(f"配置文件 {f.name} 必须是 JSON 对象")
         for k, v in user.items():
             if k in ROLES and isinstance(v, dict):
                 cfg[k].update(v)
@@ -135,7 +173,7 @@ def load_config(duet_dir: Path, args=None):
         if opt:  # 形如 claude 或 codex:gpt-5（加冒号且留空如 claude: 表示清除模型用默认）
             cli, sep, model = opt.partition(":")
             if cli != cfg[role]["cli"]:
-                cfg[role] = {"cli": cli, "model": "", "args": None}
+                cfg[role] = {"cli": cli, "model": "", "effort": "", "args": None}
             if sep:
                 cfg[role]["model"] = model
     for role in ROLES:
@@ -164,21 +202,20 @@ def render(tpl, **kw):
 
 def parse_stages(plan_text: str) -> list[dict]:
     stages: list[dict] = []
-    in_fence = False
+    fence = FenceTracker()
     cur_title: str | None = None
     buf: list[str] = []
     for line in plan_text.splitlines():
-        if line.lstrip().startswith("```"):
-            in_fence = not in_fence
+        if fence.feed(line):
             if cur_title is not None:
                 buf.append(line)
             continue
-        if not in_fence and STAGE_HDR_RE.match(line):
+        if not fence.active and STAGE_HDR_RE.match(line):
             if cur_title is not None:
                 stages.append({"title": cur_title, "text": "\n".join(buf).strip()})
             cur_title = line.lstrip("#").strip()
             buf = [line]
-        elif not in_fence and H2_RE.match(line) and cur_title is not None:
+        elif not fence.active and H2_RE.match(line) and cur_title is not None:
             stages.append({"title": cur_title, "text": "\n".join(buf).strip()})
             cur_title, buf = None, []
         elif cur_title is not None:
@@ -196,11 +233,20 @@ def resolve_plan(wd: Path, plan_arg: str) -> Path:
 # ───────────────────────────── 命令 ─────────────────────────────
 
 
-def new_state(plan: Path, plan_text: str | None = None):
+def with_verification(text: str, verification: Path) -> str:
+    return text + "\n\n## 关联验证计划\n\n" + verification.read_text(encoding="utf-8")
+
+
+def new_state(plan: Path, plan_text: str | None = None, *, verification: Path | None = None):
     """新建任务状态。方案正文在此刻冻结进 state（plan_text），之后续跑不再读取方案文件。"""
     text = plan.read_text(encoding="utf-8") if plan_text is None else plan_text
     stages = [s["title"] for s in parse_stages(text)]
+    sources = {}
+    if verification:
+        sources = {"verification_plan": str(verification), "implementation_chars": len(text)}
+        text = with_verification(text, verification)
     return {
+        **sources,
         "plan": str(plan),
         "plan_text": text,
         "phase": "bootstrap",
@@ -211,6 +257,7 @@ def new_state(plan: Path, plan_text: str | None = None):
         "stage_log": [],
         "agents": {},
         "models": {},
+        "efforts": {},
         "sessions": {},
         "boot": {},
         "pending": None,
@@ -222,7 +269,15 @@ def new_state(plan: Path, plan_text: str | None = None):
 
 def load_state(dd: Path):
     f = dd / "state.json"
-    return json.loads(f.read_text(encoding="utf-8")) if f.exists() else None
+    if not f.exists():
+        return None
+    try:
+        data = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        die(f"状态文件 {f.name} 格式损坏：{e}")
+    if not isinstance(data, dict):
+        die(f"状态文件 {f.name} 必须是 JSON 对象")
+    return data
 
 
 def save_state(dd: Path, st: dict):

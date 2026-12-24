@@ -1,21 +1,20 @@
 (() => {
   "use strict";
   const D = window.Duet;
-  const { $, el, api, setMarkdown, toast, fmtK, fmtHit, fmtClock, CN, STATUS_TEXT } = D;
+  const { $, el, api, setMarkdown, toast, fmtK, fmtHit, CN, STATUS_TEXT } = D;
   const TITLE_PREFIX = { waiting: "⏸ ", blocked: "⛔ ", done: "✅ ", max_rounds: "⏹ ", error: "✖ " };
 
+  let stateSeq = 0;
   let state = null, seenSeq = 0, initialSeq = 0, es = null, refreshTimer = null, timelineTimer = null;
   let pauseRequested = false, selectedLabel = null, drawerTab = "report", drawerRole = "implementer";
   let drawerCtx = { mode: "live", hid: null };
   let pendingData = null, pendingExpanded = false, pendingRole = "implementer", activeCheckBuf = {};
   let logViewMode = "structured";
   let pendingSay = null;
-  let connTimer = null, connDead = false;
+  let connTimer = null;
   // 横幅每次重绘都会重建输入框，用草稿变量保住正在输入的内容
   let noteDraft = "", gateDraft = "", replyDraft = "";
   const cards = new Map(), notices = [], checkCards = new Map(), checkPreNodes = new Map();
-  const activeStart = { implementer: null, verifier: null };
-  const lastActivityAt = { implementer: null, verifier: null };
   const expandedStages = new Set();
 
   function notifyStatus(st, detail) {
@@ -25,8 +24,8 @@
   }
 
   function shortStageTitle(title, num) {
-    const cleaned = String(title || "").replace(/^(?:阶段|phase|stage)\s*\d+\s*[:：.、\-—]?\s*/i, "").trim();
-    return num + (cleaned ? " " + (cleaned.length > 14 ? cleaned.slice(0, 14) + "…" : cleaned) : "");
+    const cleaned = String(title || "").replace(/^(?:阶段|phase|stage)\s*\d+\s*[:：.、·\-—]?\s*/i, "").trim();
+    return cleaned || ("阶段 " + num);
   }
 
   function renderStages() {
@@ -34,16 +33,19 @@
     bar.textContent = "";
     if (stages.length < 2) { bar.hidden = true; return; }
     bar.hidden = false;
-    bar.appendChild(el("span", { className: "stages-label" }, "阶段"));
     const cur = Number((state && state.stage) || 1);
     const passed = new Set(((state && state.stage_log) || []).map((x) => Number(x.stage)));
     const allDone = state && state.status === "done";
     stages.forEach((title, idx) => {
       const n = idx + 1;
       const st = (allDone || passed.has(n) || n < cur) ? "passed" : (n === cur ? "current" : "todo");
-      const icon = st === "passed" ? "✔ " : (st === "current" ? "● " : "○ ");
-      if (idx > 0) bar.appendChild(el("span", { className: "stage-arrow" }, "──"));
-      bar.appendChild(el("span", { className: "stage-step", "data-stage": n, "data-state": st, title }, icon + shortStageTitle(title, n)));
+      if (idx > 0) bar.appendChild(el("span", { className: "stage-arrow" }));
+      bar.appendChild(el("button", {
+        className: "stage-step", "data-stage": n, "data-state": st,
+        title: "定位到方案 · " + title, "aria-label": "定位到方案 · " + title,
+        onClick: () => D.workspace.locateStage(idx, true)
+      },
+        el("b", null, st === "passed" ? "✓" : String(n)), el("span", null, shortStageTitle(title, n))));
     });
   }
 
@@ -52,20 +54,42 @@
     const st = state.status || "idle";
     $("project-name").textContent = state.project_name || "未选择项目";
     $("project-name").title = state.workdir || "";
-    $("nav-project-hint").textContent = state.project_name || "未选择项目";
-    const planBase = state.plan ? state.plan.split("/").pop() : "未选择方案";
-    $("plan-name").textContent = planBase;
-    const impl = (state.agents && state.agents.implementer) || { cli: "claude", model: "" };
-    const ver = (state.agents && state.agents.verifier) || { cli: "codex", model: "" };
-    const fmtAg = (a) => a.model ? a.cli + ":" + a.model : a.cli;
-    $("agents-pair").textContent = fmtAg(impl) + " → " + fmtAg(ver);
-    $("live-title-implementer").textContent = "实时 · 实施者 (" + fmtAg(impl) + ")";
-    $("live-title-verifier").textContent = "实时 · 验证者 (" + fmtAg(ver) + ")";
+    const impl = (state.agents && state.agents.implementer) || { cli: "claude", model: "", effort: "" };
+    const ver = (state.agents && state.agents.verifier) || { cli: "codex", model: "", effort: "" };
+    const fmtAg = (a) => {
+      const base = a.model ? (a.cli + ":" + a.model) : a.cli;
+      if (!a.effort) return base;
+      const tail = "-" + a.effort.toLowerCase();
+      return (a.model && a.model.toLowerCase().endsWith(tail)) ? base : (base + " · " + a.effort);
+    };
+    const pair = $("agents-pair");
+    pair.textContent = "";
+    for (const [role, agent] of [["implementer", impl], ["verifier", ver]]) {
+      const label = role === "implementer" ? "实施" : "验证";
+      const txt = fmtAg(agent);
+      pair.appendChild(el("button", {
+        type: "button", className: "agent-chip", "data-role": role,
+        title: "点击动态切换" + CN[role] + "的 Agent、模型或思考等级（当前：" + txt + "）",
+        onClick: () => D.openRolesDialog && D.openRolesDialog(role)
+      }, label, el("b", null, txt)));
+    }
+    pair.appendChild(el("button", {
+      type: "button", className: "plain agent-tune",
+      title: "在运行或暂停中动态调整 Agent、模型与思考等级",
+      onClick: () => D.openRolesDialog && D.openRolesDialog()
+    }, "调整"));
+    D.monitor.update(state);
+    D.planProgress.refresh();
+    const item = document.querySelector('.project-item[aria-current="true"]');
+    if (item) {
+      item.dataset.status = st;
+      item.title = state.workdir + " · " + (STATUS_TEXT[st] || st);
+      item.querySelector("i")?.setAttribute("aria-label", STATUS_TEXT[st] || st);
+    }
     const stages = state.stages || [];
     const dispRound = (st === "running" && (state.round || 0) === 0) ? 1 : (state.round || 0);
-    $("round").textContent = stages.length >= 2
-      ? ("阶段 " + (state.stage || 1) + "/" + stages.length + " · 本阶段第 " + dispRound + "/" + (state.max_rounds || 5) + " 轮")
-      : ("第 " + dispRound + "/" + (state.max_rounds || 5) + " 轮");
+    const roundText = dispRound ? ("第 " + dispRound + "/" + (state.max_rounds || 5) + " 轮") : "待开始";
+    $("round").textContent = stages.length >= 2 ? ("阶段 " + (state.stage || 1) + "/" + stages.length + " · " + roundText) : roundText;
 
     $("status").setAttribute("data-status", st);
     $("status-text").textContent = STATUS_TEXT[st] || st;
@@ -76,13 +100,20 @@
       bgPill.hidden = !showBg;
       if (showBg) {
         bgPill.setAttribute("data-status", st);
-        bgText.textContent = (STATUS_TEXT[st] || st) + " · 回到运行台";
+        bgText.textContent = (STATUS_TEXT[st] || st) + " · 回到工作台";
       }
     }
 
     document.title = (TITLE_PREFIX[st] || "") + "双轨同行 · Tandem" + (state.project_name ? " · " + state.project_name : "");
     const u = state.usage || {};
     $("cache-summary").textContent = "缓存命中 实施 " + fmtHit(u.implementer) + " · 验证 " + fmtHit(u.verifier);
+    $("cache-summary").hidden = !u.implementer?.in && !u.verifier?.in;
+    const idle = st === "idle" && !state.lock;
+    $("run-panel").classList.toggle("idle", idle);
+    $("round").hidden = idle;
+    $("btn-pause").hidden = st !== "running";
+    $("btn-stop").hidden = st !== "running" && !state.running;
+    if (["waiting", "blocked"].includes(st)) $("btn-stop").hidden = true;
     renderStages();
 
     const extLocked = Boolean(state.lock && !state.running);
@@ -122,20 +153,33 @@
       showFooter = false;
     }
     if (footer) footer.hidden = !showFooter;
+    D.workspace?.updateContext(state);
   }
 
   async function refreshPending() {
     if (!state) return;
-    try { pendingData = await api("GET", D.apiBase() + "/pending"); } catch (_) { pendingData = null; }
+    const pid = D.pid;
+    const data = await api("GET", D.apiBase() + "/pending").catch(() => null);
+    if (pid === D.pid) pendingData = data;
   }
 
   function renderNextBanner() {
     const box = $("next-banner");
     if (!state) { box.textContent = ""; return; }
     const st = state.status || "idle";
+    const newTask = () => D.workspace.newTask();
     if (st !== "running") noteDraft = "";
     if (st !== "waiting") { gateDraft = ""; pendingRole = "implementer"; }
     if (st !== "blocked") replyDraft = "";
+    const focused = box.contains?.(document.activeElement) && box.dataset.status === st
+      ? document.activeElement : null;
+    const restoreFocus = (target) => {
+      if (!focused || focused.tagName !== target.tagName) return;
+      target.focus({ preventScroll: true });
+      if (typeof focused.selectionStart === "number" && typeof focused.selectionEnd === "number") {
+        try { target.setSelectionRange(focused.selectionStart, focused.selectionEnd); } catch (_) {}
+      }
+    };
     box.setAttribute("data-status", st);
     box.textContent = "";
 
@@ -143,7 +187,7 @@
     if (extLocked) {
       box.appendChild(el("div", { className: "banner-row" },
         el("span", { className: "banner-title" }, "外部实例运行中（" + state.lock.mode + ", pid=" + state.lock.pid + "）"),
-        el("button", { className: "primary", onClick: () => loadRunView() }, "刷新状态")
+        el("button", { className: "primary", onClick: () => loadRunView().catch(err => toast(err.message)) }, "刷新状态")
       ));
       return;
     }
@@ -161,20 +205,21 @@
       ? el("div", { className: "event-note warning" }, "⚠ 方案文件在任务开始后被修改。「继续」使用的是任务开始时的方案版本；想按新方案执行请新建任务。")
       : null;
 
+    if (state.running && !["running", "waiting", "blocked"].includes(st)) {
+      box.appendChild(el("div", {className: "banner-title"}, "正在等待角色回复…"));
+      return;
+    }
     if (st === "idle") {
+      const hasPlan = Boolean(D.workspace?.plan());
       box.appendChild(el("div", { className: "banner-row" },
-        el("span", { className: "banner-title" }, "还没有任务"),
-        el("div", { className: "banner-actions" },
-          el("button", { onClick: () => D.go("#/p/" + D.pid + "/plans") }, "去写方案"),
-          el("button", { className: "primary", onClick: () => D.openWizard() }, "新任务")
-        )
+        el("span", { className: "banner-title" }, hasPlan ? "准备开始协作" : "先准备一份方案"),
+        el("button", { className: "primary", onClick: () => hasPlan ? D.workspace.newTask() : D.workspace.createPlan() },
+          hasPlan ? "启动任务" : "新建方案")
       ));
     } else if (st === "running") {
-      const runningRoles = ["implementer", "verifier"].filter((r) => activeStart[r]).map((r) => CN[r]).join(" ∥ ") || "引擎";
-      const noteText = pauseRequested ? "（已请求本轮后暂停）" : "";
       const noteInput = el("input", {
         type: "text",
-        placeholder: "输入补充说明，将在下一次转交时附加到消息末尾（回车提交）…",
+        placeholder: "补充说明，将在下次转交时发送…",
         value: noteDraft,
         onInput: (e) => { noteDraft = e.target.value; }
       });
@@ -191,9 +236,7 @@
       noteInput.addEventListener("keydown", (e) => {
         if (e.key === "Enter") { e.preventDefault(); submitNote(); }
       });
-      box.appendChild(el("div", { className: "banner-row" },
-        el("span", { className: "banner-title" }, "● " + runningRoles + " 处理中…" + noteText)
-      ));
+      if (pauseRequested) box.appendChild(el("span", {className:"banner-title"}, "已请求本轮后暂停"));
       const qnotes = state.queued_notes || [];
       if (qnotes.length) {
         const list = el("div", { className: "queued-list" }, el("span", { className: "mono-sm" }, "将附加到下一条消息："));
@@ -212,6 +255,7 @@
         noteInput,
         el("button", { className: "primary sm", onClick: submitNote }, "附加")
       ));
+      restoreFocus(noteInput);
     } else if (st === "waiting") {
       const w = state.waiting || {};
       const isSwitch = Boolean(w.stage_switch && w.prev_stage);
@@ -231,12 +275,8 @@
         acts.appendChild(el("button", { className: "sm", onClick: () => openDrawerTab({ label: "all", role: "implementer" }, "changes") }, "查看改动"));
         for (const c of checks) acts.appendChild(runCheckBtn(c));
       }
+      acts.appendChild(el("button", { className: "sm", onClick: () => D.openRolesDialog && D.openRolesDialog() }, "调整模型"));
       acts.appendChild(el("button", { className: "sm danger", onClick: doStop }, "停止"));
-      acts.appendChild(el("button", { onClick: async () => {
-        const txt = noteInput.value.trim();
-        if (!txt) { toast("请先输入补充说明"); noteInput.focus(); return; }
-        await doContinue({ note: txt });
-      } }, "附加说明并放行"));
       acts.appendChild(el("button", { className: "primary", onClick: () => doContinue(noteInput.value.trim() ? { note: noteInput.value.trim() } : {}) }, primaryLabel));
       box.appendChild(el("div", { className: "banner-row" }, el("span", { className: "banner-title" }, title), acts));
 
@@ -262,6 +302,7 @@
         box.appendChild(pre);
       }
       box.appendChild(el("div", { className: "banner-inline" }, el("span", { className: "mono-sm" }, "附加说明："), noteInput));
+      restoreFocus(noteInput);
     } else if (st === "blocked") {
       const who = CN[state.blocked_role] || "角色";
       const replyInput = el("textarea", { rows: "2", placeholder: "输入给" + who + "的回复（⌘/Ctrl+Enter 提交）…", value: replyDraft, onInput: (e) => { replyDraft = e.target.value; } });
@@ -275,25 +316,44 @@
         if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submitReply(); }
       });
       box.appendChild(el("div", { className: "banner-row" },
-        el("span", { className: "banner-title" }, "⛔ " + who + "受阻，需要人类回复"),
+        el("span", { className: "banner-title" }, "⛔ 等待你的决策（来自" + who + "）"),
         el("div", { className: "banner-actions" },
+          el("button", { className: "sm", onClick: () => D.openRolesDialog && D.openRolesDialog(state.blocked_role || "implementer") }, "调整模型"),
           el("button", { className: "sm", onClick: () => openDrawerTab({ label: "session", role: state.blocked_role || "implementer" }, "session") }, "查看完整报告"),
           el("button", { className: "sm danger", onClick: doStop }, "停止"),
           el("button", { className: "primary", onClick: submitReply }, "回复并继续")
         )
       ));
-      if (state.blocked_tail) box.appendChild(el("pre", { className: "banner-pre" }, state.blocked_tail));
+      const bInfo = state.blocked_info;
+      if (bInfo && bInfo.summary) {
+        const card = el("div", { className: "blocked-decision md-body" });
+        setMarkdown(card, bInfo.summary);
+        box.appendChild(card);
+        if (Array.isArray(bInfo.quick_replies) && bInfo.quick_replies.length) {
+          const qr = el("div", { className: "quick-replies" }, el("span", { className: "mono-sm" }, "快捷填入："));
+          for (const opt of bInfo.quick_replies) {
+            qr.appendChild(el("button", {
+              type: "button", className: "quick-reply-chip",
+              onClick: () => { replyInput.value = opt; replyDraft = opt; replyInput.focus(); }
+            }, opt));
+          }
+          box.appendChild(qr);
+        }
+      } else if (state.blocked_tail) {
+        box.appendChild(el("pre", { className: "banner-pre" }, state.blocked_tail));
+      }
       if (planEditedWarn) box.appendChild(planEditedWarn);
       box.appendChild(el("div", { className: "banner-inline" }, replyInput));
+      restoreFocus(replyInput);
       return;
     } else if (st === "stopped") {
-      const to = state.pending ? ("待发给 " + (CN[state.pending.role] || state.pending.role)) : "启动阶段";
+      const next = state.pending ? "下一步 · " + (CN[state.pending.role] || "双方协作") : "等待继续";
       box.appendChild(el("div", { className: "banner-row" },
-        el("span", { className: "banner-title" }, "⏸ 已停止于 阶段 " + (state.stage || 1) + " · 第 " + (state.round || 0) + " 轮 · " + to),
+        el("span", { className: "banner-title" }, next),
         el("div", { className: "banner-actions" },
-          el("button", { className: "sm", onClick: async () => { await refreshPending(); pendingExpanded = !pendingExpanded; renderNextBanner(); } }, pendingExpanded ? "收起待发消息" : "查看待发消息"),
-          el("button", { onClick: () => D.openWizard() }, "新任务"),
-          el("button", { className: "primary", onClick: () => doContinue({}) }, "继续")
+          state.pending ? el("button", { className: "plain text-action", onClick: async () => { await refreshPending(); pendingExpanded = !pendingExpanded; renderNextBanner(); } }, pendingExpanded ? "收起消息" : "待发消息") : null,
+          el("button", { onClick: newTask }, "新任务"),
+          el("button", { className: "primary", onClick: () => doContinue({}) }, "继续任务")
         )
       ));
       if (pendingExpanded && pendingData && pendingData.msg) box.appendChild(el("pre", { className: "banner-pre" }, pendingData.msg));
@@ -302,7 +362,7 @@
         el("span", { className: "banner-title" }, "⏹ 阶段 " + (state.stage || 1) + " 已用完 " + (state.max_rounds || 5) + " 轮，仍未通过"),
         el("div", { className: "banner-actions" },
           el("button", { onClick: () => { $("dlg-add-rounds").value = "2"; $("rounds-dialog").showModal(); } }, "自定义轮数"),
-          el("button", { onClick: () => D.openWizard() }, "新任务"),
+          el("button", { onClick: newTask }, "新任务"),
           el("button", { className: "primary", onClick: () => doContinue({ rounds: (state.max_rounds || 5) + 2 }) }, "再给 2 轮")
         )
       ));
@@ -313,23 +373,21 @@
         el("span", { className: "banner-title" }, "✖ 出错：" + errMsg),
         el("div", { className: "banner-actions" },
           el("button", { className: "sm", onClick: () => openDrawerTab({ label: "log", role: errRole }, "log") }, "查看完整日志"),
-          el("button", { className: "sm", onClick: () => D.go("#/p/" + D.pid + "/settings") }, "修改角色设置"),
+          el("button", { className: "sm", onClick: () => D.openRolesDialog ? D.openRolesDialog(errRole) : D.go("#/p/" + D.pid + "/settings") }, "切换 Agent / 模型"),
           el("button", { className: "primary", onClick: () => doContinue({}) }, "重试")
         )
       ));
       if (state.error_log_tail) box.appendChild(el("pre", { className: "banner-pre" }, state.error_log_tail));
     } else if (st === "done") {
-      const u = state.usage || {};
       const stageTxt = (state.stage_log && state.stage_log.length)
         ? state.stage_log.map((x) => "阶段" + x.stage + ":" + x.rounds + "轮").join(" · ")
         : ("共 " + (state.round || 0) + " 轮");
       const acts = el("div", { className: "banner-actions" });
       for (const c of checks) acts.appendChild(runCheckBtn(c));
-      acts.appendChild(el("button", { onClick: () => D.go("#/p/" + D.pid + "/history") }, "历史"));
-      acts.appendChild(el("button", { onClick: () => D.openWizard() }, "新任务"));
+      acts.appendChild(el("button", { onClick: newTask }, "新任务"));
       acts.appendChild(el("button", { className: "primary", onClick: () => openDrawerTab({ label: "all", role: "implementer" }, "changes") }, "查看改动"));
       box.appendChild(el("div", { className: "banner-row" },
-        el("span", { className: "banner-title" }, "✅ 验证通过 · " + stageTxt + " · 缓存命中 实施 " + fmtHit(u.implementer) + " / 验证 " + fmtHit(u.verifier)),
+        el("span", { className: "banner-title" }, "验证通过 · " + stageTxt),
         acts
       ));
     }
@@ -362,6 +420,7 @@
         let badgeText = "完成", badgeCls = "badge";
         if (c.state === "running") { badgeText = "运行中…"; badgeCls += " running"; }
         else if (c.state === "stopped") badgeText = "已停止";
+        else if (c.state === "failed") { badgeText = "调用失败"; badgeCls += " fail"; }
         else if (c.verdict) {
           const vMap = { PASS: "✔ 通过", FAIL: "✖ 打回", BLOCKED: "⛔ 受阻" };
           badgeText = vMap[c.verdict] || c.verdict;
@@ -386,8 +445,11 @@
           type: "button",
           className: "card" + (c.state === "running" ? " running" : "") + (selectedLabel === c.label ? " selected" : ""),
           "data-label": c.label,
+          "data-role": c.role,
           title: c.label,
-          onClick: c.state !== "running" ? () => onCardClick(c) : null
+          onClick: c.state === "running"
+            ? () => (D.liveConsole ? D.liveConsole.open(c.role) : selectTab("live"))
+            : () => onCardClick(c)
         };
         if (c.verdict) attrs["data-verdict"] = c.verdict;
         else if (c.status) attrs["data-status"] = c.status;
@@ -451,13 +513,13 @@
     root.textContent = "";
     checkPreNodes.clear();
     const list = Array.from(cards.values());
-    $("timeline-count").textContent = list.length ? list.length + " 项" : "";
+    $("timeline-count").textContent = list.length ? String(list.length) : "";
     if (!list.length && !notices.length && !checkCards.size) {
-      root.appendChild(el("div", { className: "empty-hint" }, "暂无轮次记录。点击「新任务」选择方案启动协作。"));
+      root.appendChild(el("div", { className: "empty-hint" }, "还没有轮次记录"));
       return;
     }
     const stages = (state && state.stages) || [];
-    const onCard = (c) => openDrawerTab(c, "report");
+    const onCard = (c) => openDrawerTab(c, ["failed", "stopped"].includes(c.state) ? "log" : "report");
     const stageNodes = buildStageTimeline(
       list, stages, (state && state.stage_log) || [], expandedStages,
       (state && state.stage) || 1, state && state.status,
@@ -497,56 +559,15 @@
     }, 25);
   }
 
-  function appendLiveDivider(role, labelText) {
-    const pane = $("live-" + role);
-    if (!pane) return;
-    const empty = pane.querySelector(".live-empty");
-    if (empty) empty.remove();
-    const nearBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 40;
-    pane.appendChild(el("div", { className: "live-divider" }, "── " + labelText + " ──"));
-    while (pane.children.length > 350) pane.removeChild(pane.firstChild);
-    if (nearBottom) pane.scrollTop = pane.scrollHeight;
-  }
-
-  function appendActivity(role, tool, detail) {
-    const pane = $("live-" + role);
-    if (!pane) return;
-    const empty = pane.querySelector(".live-empty");
-    if (empty) empty.remove();
-    lastActivityAt[role] = Date.now() / 1000;
-    const nearBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 40;
-    pane.appendChild(el("div", { className: "live-item" }, "· ", el("span", { className: "live-tool" }, tool || ""), detail ? " " + detail : ""));
-    while (pane.children.length > 350) pane.removeChild(pane.firstChild);
-    if (nearBottom) pane.scrollTop = pane.scrollHeight;
-  }
-
-  function clearLivePanes() {
-    for (const r of ["implementer", "verifier"]) {
-      activeStart[r] = null;
-      lastActivityAt[r] = null;
-      const pane = $("live-" + r);
-      pane.textContent = "";
-      pane.appendChild(el("div", { className: "live-empty" }, "等待工具调用…"));
-    }
-    updateTimers();
-  }
-
-  function updateTimers() {
-    if (connDead) return;
-    const now = Date.now() / 1000;
-    for (const r of ["implementer", "verifier"]) {
-      const t = $("timer-" + r);
-      if (activeStart[r]) {
-        const silent = now - (lastActivityAt[r] || activeStart[r]);
-        t.textContent = "⏱ " + fmtClock(now - activeStart[r]) + (silent >= 5 ? " · 思考中…" : "");
-        t.classList.add("active");
-      } else {
-        t.textContent = "空闲";
-        t.classList.remove("active");
-      }
+  function selectTab(target) {
+    $("run-grid").setAttribute("data-mtab", target);
+    $("activity-filter").hidden = target !== "live";
+    for (const btn of document.querySelectorAll("[data-mtab-btn]")) {
+      const active = btn.dataset.mtabBtn === target;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
     }
   }
-  setInterval(updateTimers, 1000);
 
   // ──── Structured Raw Log Formatter ────
   function parseStructuredLog(rawText, onlyErr) {
@@ -602,6 +623,42 @@
           } else if (t === "tool_use" && !onlyErr) {
             const nm = ev.tool_name || (ev.part && ev.part.tool) || ev.name || "tool";
             rows.push({ tag: "工具", text: String(nm), err: false });
+          } else if (ev.event === "init" && !onlyErr) {
+            const m = (ev.init && ev.init.model) || "";
+            rows.push({ tag: "会话", text: "agy 已连接" + (m ? " · " + m : ""), err: false });
+          } else if (ev.event === "step_update") {
+            const su = ev.step_update || {};
+            if (su.step_type === "tool") {
+              const ti = su.tool_info || {};
+              const nm = su.tool_name || ti.name || "tool";
+              const isErr = su.state === "ERROR" || su.state === "FAILED";
+              if (!onlyErr || isErr) {
+                const p = ti.parameters || {};
+                const det = p.CommandLine || p.Path || p.TargetFile || p.Pattern || p.Query || p.command || p.path || "";
+                if (su.state === "ACTIVE" || isErr) {
+                  rows.push({ tag: isErr ? "错误" : "工具", text: nm + (det ? " " + String(det).slice(0, 180) : ""), err: isErr });
+                }
+              }
+            } else if (su.step_type === "agent_response" && su.text_delta && !onlyErr) {
+              rows.push({ tag: "回复", text: String(su.text_delta).slice(0, 300), err: false });
+            }
+          } else if (ev.event === "result") {
+            const r = ev.result || ev;
+            const isErr = Boolean(r.error || (r.status && !["success", "SUCCESS"].includes(r.status)));
+            if (!onlyErr || isErr) {
+              rows.push({ tag: isErr ? "错误" : "结果", text: String(r.error || r.response || r.status || "").slice(0, 400), err: isErr });
+            }
+          } else if (!t && (ev.status || "response" in ev || ev.conversation_id)) {
+            const isErr = Boolean(ev.error || (ev.status && !["success", "SUCCESS"].includes(ev.status)));
+            if (!onlyErr || isErr) {
+              const interrupted = isErr && (ev.error === "interrupted" || ev.finished_reason === "interrupted");
+              const msg = interrupted
+                ? "本轮进程已中断（" + String(ev.error || ev.status) + "）"
+                : isErr
+                  ? String(ev.error || ev.status || "执行失败")
+                  : String(ev.response || "执行完成");
+              rows.push({ tag: interrupted ? "已中断" : (isErr ? "错误" : "结果"), text: msg.slice(0, 400), err: isErr });
+            }
           } else if (!onlyErr && t) {
             rows.push({ tag: t, text: ln.slice(0, 200), err: false });
           }
@@ -786,10 +843,19 @@
           if (data.truncated_file) {
             logContainer.appendChild(el("div", { className: "mono-sm", style: "margin-bottom:6px" }, "（日志文件较大，已仅读取尾部 2 MiB 内容）"));
           }
+          const isLiveRunning = !isHist && state && state.status === "running"
+            && Array.from(cards.values()).some((card) => card.role === drawerRole && card.state === "running");
+          const isNonStreaming = /--output-format\s+json(?:\s|$)/.test(data.text || "");
+          const runningHint = () => el("div", { className: "empty-hint", style: "margin-top:8px" },
+            isNonStreaming
+              ? "当前工具（agy）会在本轮结束后一次性输出完整日志，运行期间暂无逐行输出属于正常现象。"
+              : "进程已启动，正在等待输出…");
           if (logViewMode === "structured") {
             const entries = parseStructuredLog(data.text || "", onlyErr);
             if (!entries.length) {
-              logContainer.appendChild(el("div", { className: "empty-hint" }, onlyErr ? "未发现错误行。" : "暂无原始日志。"));
+              logContainer.appendChild(onlyErr
+                ? el("div", { className: "empty-hint" }, "未发现错误行。")
+                : (isLiveRunning ? runningHint() : el("div", { className: "empty-hint" }, "暂无原始日志。")));
               return;
             }
             const wrap = el("div", { className: "log-list" });
@@ -800,9 +866,15 @@
               ));
             }
             logContainer.appendChild(wrap);
+            if (!onlyErr && isLiveRunning && entries.length <= 1 && entries[0].tag === "命令") {
+              logContainer.appendChild(runningHint());
+            }
           } else {
             const txt = onlyErr ? ((data.error_lines || []).join("\n") || "（未发现错误行）") : (data.text || "（暂无原始日志）");
             logContainer.appendChild(el("pre", { className: "banner-pre", style: "max-height:none" }, txt));
+            if (!onlyErr && isLiveRunning && (data.total_lines || 0) <= 1) {
+              logContainer.appendChild(runningHint());
+            }
           }
         };
         for (const r of ["implementer", "verifier"]) {
@@ -843,8 +915,13 @@
   }
 
   async function refreshStateOnly() {
-    state = await api("GET", D.apiBase() + "/state");
+    const seq = stateSeq;
+    if (!D.pid) return;
+    const next = await api("GET", D.apiBase() + "/state");
+    if (seq !== stateSeq) return;
+    state = next;
     if (state.status === "waiting" || state.status === "stopped") await refreshPending();
+    if (seq !== stateSeq) return;
     renderHeader();
     renderNextBanner();
   }
@@ -861,19 +938,23 @@
     if (!ev || typeof ev.seq !== "number" || ev.seq <= seenSeq) return;
     seenSeq = ev.seq;
     const isLive = ev.seq > initialSeq, t = ev.type;
+    D.monitor.record(ev);
+    D.planProgress.record(ev);
     const paintTimeline = () => { if (isLive) renderTimeline(); else scheduleTimelineRender(); };
 
     if (t === "run_started") {
       pauseRequested = false;
-      if (state) Object.assign(state, { status: "running", max_rounds: ev.max_rounds, pause_each: ev.pause_each, pause_mode: ev.pause_mode || "never", stage: ev.stage || 1, stages: ev.stages || [] });
+      notices.length = 0;
+      if (isLive) selectTab("live");
+      if (isLive && state) Object.assign(state, { status: "running", max_rounds: ev.max_rounds, pause_each: ev.pause_each, pause_mode: ev.pause_mode || "never", stage: ev.stage || 1, stages: ev.stages || [] });
       if (isLive) { renderHeader(); renderNextBanner(); scheduleRefresh(); }
       paintTimeline();
     } else if (t === "stage_started") {
-      if (state) state.stage = ev.stage;
+      if (isLive && state) { state.stage = ev.stage; state.round = 1; }
       if (isLive) { renderHeader(); scheduleRefresh(); }
       paintTimeline();
     } else if (t === "stage_passed") {
-      if (state) {
+      if (isLive && state) {
         state.stage_log = (state.stage_log || []).filter((x) => Number(x.stage) !== Number(ev.stage));
         state.stage_log.push({ stage: ev.stage, title: ev.title, rounds: ev.rounds, report: ev.report });
       }
@@ -881,61 +962,79 @@
       if (isLive) { renderHeader(); scheduleRefresh(); }
       paintTimeline();
     } else if (t === "turn_started") {
-      activeStart[ev.role] = ev.ts || Date.now() / 1000;
-      lastActivityAt[ev.role] = activeStart[ev.role];
-      const dispRnd = ev.round > 0 ? ev.round : 1;
-      if (state && ev.kind !== "say" && dispRnd > (state.round || 0)) state.round = dispRnd;
+      if (isLive && state && ev.kind !== "say") {
+        state.round = ev.round || 1;
+        state.status = "running";
+      }
       cards.set(ev.label, { label: ev.label, stage: ev.stage || 1, role: ev.role, round: ev.round, kind: ev.kind, cli: ev.cli, model: ev.model, state: "running" });
-      const divPrefix = ((state && (state.stages || []).length >= 2) ? ("阶段 " + (ev.stage || 1) + " · ") : "") + "第 " + dispRnd + " 轮 · " + cardTitle(ev);
-      appendLiveDivider(ev.role, divPrefix);
       paintTimeline();
-      if (isLive) { updateTimers(); renderHeader(); renderNextBanner(); }
-    } else if (t === "activity") {
-      appendActivity(ev.role, ev.tool, ev.detail);
+      if (isLive) { renderHeader(); renderNextBanner(); }
+    } else if (t === "turn_failed") {
+      const card = cards.get(ev.label);
+      if (card) card.state = "failed";
+      paintTimeline();
     } else if (t === "turn_finished") {
-      activeStart[ev.role] = null;
-      lastActivityAt[ev.role] = null;
       const prev = cards.get(ev.label) || {};
       cards.set(ev.label, { ...ev, stage: ev.stage || prev.stage || 1, kind: ev.kind || prev.kind, state: "done" });
+      for (let i = notices.length - 1; i >= 0; i--) {
+        if (notices[i].retry && notices[i].role === ev.role) notices.splice(i, 1);
+      }
       paintTimeline();
       if (isLive) {
-        updateTimers();
-        scheduleRefresh();
         if (ev.kind === "say") {
           pendingSay = null;
+          if (state) state.running = false;
           if ($("drawer").classList.contains("open") && drawerCtx.mode === "live" && drawerTab === "session") {
             loadDrawer();
           }
         }
+        scheduleRefresh();
       }
     } else if (t === "warning") {
-      notices.push({ seq: ev.seq, level: "warning", message: ev.message });
+      notices.push({ seq: ev.seq, level: "warning", message: ev.message, retry: Boolean(ev.retry), role: ev.role || "" });
       paintTimeline();
     } else if (t === "waiting") {
       pauseRequested = false; pendingExpanded = false; pendingRole = "implementer";
-      if (state) { state.status = "waiting"; state.waiting = { desc: ev.desc, to: ev.to, round: ev.round, stage: ev.stage, stage_switch: ev.stage_switch, prev_stage: ev.prev_stage }; }
+      if (isLive && state) { state.status = "waiting"; state.waiting = { desc: ev.desc, to: ev.to, round: ev.round, stage: ev.stage, stage_switch: ev.stage_switch, prev_stage: ev.prev_stage }; }
       if (isLive) { renderHeader(); renderNextBanner(); notifyStatus("waiting", ev.desc); scheduleRefresh(); }
     } else if (t === "blocked") {
-      if (state) { state.status = "blocked"; state.blocked_role = ev.role; }
+      if (isLive && state) { state.status = "blocked"; state.blocked_role = ev.role; }
       if (isLive) { renderHeader(); renderNextBanner(); notifyStatus("blocked", (CN[ev.role] || ev.role) + "等待人工回复"); scheduleRefresh(); }
     } else if (t === "stopped") {
-      pauseRequested = false; activeStart.implementer = activeStart.verifier = null; lastActivityAt.implementer = lastActivityAt.verifier = null;
+      pauseRequested = false;
+      const hadSay = Boolean(pendingSay);
       pendingSay = null;
       for (const c of cards.values()) if (c.state === "running") c.state = "stopped";
-      if (state) state.status = "stopped";
+      if (isLive && state) {
+        if (hadSay) state.running = false;
+        else state.status = "stopped";
+      }
       paintTimeline();
-      if (isLive) { updateTimers(); renderHeader(); renderNextBanner(); scheduleRefresh(); }
+      if (isLive) {
+        renderHeader(); renderNextBanner(); scheduleRefresh();
+        if (hadSay && $("drawer").classList.contains("open") && drawerCtx.mode === "live" && drawerTab === "session") {
+          loadDrawer();
+        }
+      }
     } else if (t === "error") {
-      activeStart.implementer = activeStart.verifier = null; lastActivityAt.implementer = lastActivityAt.verifier = null;
+      const hadSay = Boolean(pendingSay);
       pendingSay = null;
+      if (isLive && hadSay && state) state.running = false;
       notices.push({ seq: ev.seq, level: "error", message: ev.message });
       paintTimeline();
-      if (isLive) { updateTimers(); notifyStatus("error", ev.message); scheduleRefresh(); }
-    } else if (t === "run_finished") {
-      pauseRequested = false; activeStart.implementer = activeStart.verifier = null; lastActivityAt.implementer = lastActivityAt.verifier = null;
-      if (state) { state.status = ev.status; state.round = ev.round; if (ev.usage) state.usage = ev.usage; }
       if (isLive) {
-        updateTimers(); renderHeader(); renderNextBanner();
+        notifyStatus("error", ev.message); scheduleRefresh();
+        if (hadSay && $("drawer").classList.contains("open") && drawerCtx.mode === "live" && drawerTab === "session") {
+          loadDrawer();
+        }
+      }
+    } else if (t === "run_finished") {
+      pauseRequested = false;
+      for (const c of cards.values()) if (c.state === "running") c.state = "stopped";
+      paintTimeline();
+      if (isLive && state) { state.status = ev.status; state.round = ev.round; if (ev.usage) state.usage = ev.usage; }
+      if (isLive) {
+        renderHeader(); renderNextBanner();
         if (["done", "max_rounds", "error"].includes(ev.status)) notifyStatus(ev.status, "第 " + ev.round + " 轮");
         scheduleRefresh();
       }
@@ -964,28 +1063,25 @@
       checkCards.set(ev.name, { name: ev.name, running: false, output: ev.output || "", exit_code: ev.exit_code });
       renderTimeline();
       if (isLive) scheduleRefresh();
-    } else if (t === "handoff") {
+    } else if (t === "handoff" || t === "config_updated") {
       if (isLive) scheduleRefresh();
     }
   }
 
   // 归档（重置 / 新任务）后事件序号从 1 重新计数：清空本地状态并重新加载，避免旧序号挡住新事件
   function handleReset() {
-    loadRunView(true);
+    loadRunView(true).catch(err => toast(err.message));
   }
 
   async function probeConnection() {
     try {
       await api("GET", "/api/settings");
-      connDead = false;
       if (D.hideConnBanner) D.hideConnBanner();
     } catch (err) {
       if (err && err.status === 403) {
-        connDead = true;
         if (es) { es.close(); es = null; }
-        if (D.showConnBanner) D.showConnBanner("error", "本地服务已重启，当前页面鉴权 token 已失效，请重新加载页面。", false);
+        if (D.showConnBanner) D.showConnBanner("error", "本地服务已重启，请刷新页面以重新连接。", false);
       } else {
-        connDead = true;
         if (D.showConnBanner) D.showConnBanner("warn", "与本地服务连接已断开，正在尝试重连…", true);
       }
     }
@@ -995,22 +1091,36 @@
     if (typeof EventSource === "undefined") return;
     if (es) { es.close(); es = null; }
     if (!D.pid && !D.DEFAULT_PID) return;
-    es = new EventSource(D.apiBase() + "/events?token=" + encodeURIComponent(D.TOKEN) + "&since=" + seenSeq);
+    const stream = es = new EventSource(D.apiBase() + "/events?token=" + encodeURIComponent(D.TOKEN) + "&monitor=1&since=" + seenSeq);
+    let external = Boolean(state?.lock && !state?.running);
+    stream.addEventListener("runtime", e => {
+      if (stream !== es) return;
+      const data = JSON.parse(e.data);
+      D.monitor.sample(data);
+      if (external !== data.external || (state?.running && !data.managed)) scheduleRefresh();
+      external = data.external;
+    });
     es.onopen = () => {
+      if (stream !== es) return;
+      D.monitor.connection(true);
       clearTimeout(connTimer);
-      connDead = false;
       if (D.hideConnBanner) D.hideConnBanner();
     };
-    es.onerror = () => {
+    es.onerror = e => {
+      if (stream !== es || e.data) return;
+      D.monitor.connection(false);
       clearTimeout(connTimer);
       connTimer = setTimeout(probeConnection, 2500);
     };
-    for (const t of ["run_started", "stage_started", "stage_passed", "turn_started", "activity", "turn_finished",
-                     "handoff", "warning", "waiting", "blocked", "stopped", "run_finished", "error",
+    for (const t of ["run_started", "stage_started", "stage_passed", "turn_started", "activity", "plan_focus", "turn_finished", "turn_failed",
+                     "handoff", "config_updated", "warning", "waiting", "blocked", "stopped", "run_finished", "error",
                      "check_started", "check_output", "check_finished"]) {
-      es.addEventListener(t, (e) => { try { handleEvent(JSON.parse(e.data)); } catch (_) {} });
+      es.addEventListener(t, e => {
+        if (es !== stream || !e.data) return;
+        try { handleEvent(JSON.parse(e.data)); } catch (err) { console.error("无法更新任务动态", err); }
+      });
     }
-    es.addEventListener("reset", () => { try { handleReset(); } catch (_) {} });
+    es.addEventListener("reset", () => { if (es === stream) handleReset(); });
   }
 
   async function doContinue(body) {
@@ -1058,24 +1168,32 @@
 
   async function loadRunView(resetLocal) {
     if (resetLocal) {
+      D.run.closeSSE();
+      state = null;
+      noteDraft = gateDraft = replyDraft = "";
+      pauseRequested = pendingExpanded = false;
+      activeCheckBuf = {};
       cards.clear(); notices.length = 0; checkCards.clear(); checkPreNodes.clear(); expandedStages.clear();
-      seenSeq = initialSeq = 0; pendingData = null; pendingSay = null; clearLivePanes(); closeDrawer();
+      seenSeq = initialSeq = 0; pendingData = null; pendingSay = null; closeDrawer();
     }
-    if (!D.pid && !D.DEFAULT_PID) return;
-    try {
-      state = await api("GET", D.apiBase() + "/state");
-      if (resetLocal) {
-        initialSeq = state.last_seq || 0;
-        for (const f of (state.rounds_files || [])) { const c = inferCard(f); cards.set(c.label, c); }
-      }
-      if (state.status === "waiting" || state.status === "stopped") await refreshPending();
-      renderHeader(); renderNextBanner(); renderTimeline();
-      if (resetLocal || !es) connectSSE();
-    } catch (err) { toast(err.message); }
+    if (!D.pid) return;
+    const seq = ++stateSeq;
+    const next = await api("GET", D.apiBase() + "/state");
+    if (seq !== stateSeq) return;
+    state = next;
+    if (resetLocal) {
+      selectTab(state.status === "running" ? "live" : "timeline");
+      initialSeq = state.last_seq || 0;
+      for (const f of (state.rounds_files || [])) { const c = inferCard(f); cards.set(c.label, c); }
+    }
+    if (state.status === "waiting" || state.status === "stopped") await refreshPending();
+    if (seq !== stateSeq) return;
+    renderHeader(); renderNextBanner(); renderTimeline();
+    if (!es) connectSSE();
   }
 
   // Event wiring
-  $("btn-start").addEventListener("click", () => D.openWizard());
+  $("btn-start").addEventListener("click", () => D.workspace.newTask());
   $("btn-continue").addEventListener("click", () => {
     if (state && state.status === "max_rounds") { $("dlg-add-rounds").value = "2"; $("rounds-dialog").showModal(); }
     else doContinue({});
@@ -1092,16 +1210,44 @@
     catch (err) { toast(err.message); }
   });
   $("btn-stop").addEventListener("click", doStop);
-  $("btn-more").addEventListener("click", (e) => {
-    e.stopPropagation();
-    $("takeover-popover").hidden = true;
-    $("more-popover").hidden = !$("more-popover").hidden;
+  if ($("btn-open-live")) $("btn-open-live").addEventListener("click", () => {
+    $("more-popover").hidden = true;
+    const activeCard = Array.from(cards.values()).find((c) => c.state === "running");
+    if (D.liveConsole) D.liveConsole.open(activeCard ? activeCard.role : "implementer");
   });
   $("btn-open-session").addEventListener("click", () => { $("more-popover").hidden = true; openDrawerTab({ label: "session", role: "implementer" }, "session"); });
   $("btn-open-changes").addEventListener("click", () => { $("more-popover").hidden = true; openDrawerTab({ label: "all", role: "implementer" }, "changes"); });
+  for (const button of document.querySelectorAll?.("[data-live-role]") || []) {
+    button.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (D.liveConsole) D.liveConsole.open(button.dataset.liveRole);
+    });
+  }
+  for (const role of ["implementer", "verifier"]) {
+    const cardNode = $("live-" + role);
+    if (cardNode && typeof cardNode.addEventListener === "function") {
+      cardNode.addEventListener("click", (e) => {
+        if (e.target && e.target.closest && e.target.closest("[data-log-role]")) return;
+        if (D.liveConsole) D.liveConsole.open(role);
+      });
+      cardNode.addEventListener("keydown", (e) => {
+        if ((e.key === "Enter" || e.key === " ") && e.target === cardNode) {
+          e.preventDefault();
+          if (D.liveConsole) D.liveConsole.open(role);
+        }
+      });
+    }
+  }
+  for (const button of document.querySelectorAll?.("[data-log-role]") || []) {
+    button.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openDrawerTab({label:"log", role:button.dataset.logRole}, "log");
+    });
+  }
   $("btn-open-log").addEventListener("click", () => { $("more-popover").hidden = true; openDrawerTab({ label: "log", role: "implementer" }, "log"); });
   $("btn-takeover").addEventListener("click", (e) => {
-    e.stopPropagation(); $("more-popover").hidden = true;
+    $("more-popover").hidden = true;
+    $("btn-more").setAttribute("aria-expanded", "false");
     renderTakeover(); $("takeover-popover").hidden = false;
   });
   $("btn-reset").addEventListener("click", () => { $("more-popover").hidden = true; $("archive-dialog").showModal(); });
@@ -1114,12 +1260,6 @@
       toast("已归档并清空，可在「历史」中回看");
     } catch (err) { toast(err.message); }
   });
-  document.addEventListener("click", (e) => {
-    for (const id of ["more-popover", "takeover-popover"]) {
-      const pop = $(id);
-      if (pop && !pop.hidden && !pop.contains(e.target) && e.target !== $("btn-more") && e.target !== $("btn-takeover")) pop.hidden = true;
-    }
-  });
   $("composer-send").addEventListener("click", handleComposerSend);
   // U12: Cmd/Ctrl + Enter sends, Enter inserts newline
   $("composer").addEventListener("keydown", (e) => {
@@ -1127,15 +1267,11 @@
   });
   $("drawer-close").addEventListener("click", closeDrawer);
   if ($("drawer-backdrop")) $("drawer-backdrop").addEventListener("click", closeDrawer);
-  if ($("bg-run-pill")) $("bg-run-pill").addEventListener("click", () => { if (D.pid) D.go("#/p/" + D.pid + "/run"); });
-  if ($("btn-conn-retry")) $("btn-conn-retry").addEventListener("click", () => { connDead = false; connectSSE(); refreshStateOnly().catch(() => {}); });
+  if ($("bg-run-pill")) $("bg-run-pill").addEventListener("click", () => { if (D.pid) D.go("#/p/" + D.pid + "/workspace"); });
+  if ($("btn-conn-retry")) $("btn-conn-retry").addEventListener("click", () => { connectSSE(); refreshStateOnly().catch(() => {}); });
   if (typeof document.querySelectorAll === "function") {
     for (const btn of document.querySelectorAll("[data-mtab-btn]")) {
-      btn.addEventListener("click", () => {
-        const target = btn.getAttribute("data-mtab-btn");
-        if ($("run-grid")) $("run-grid").setAttribute("data-mtab", target);
-        for (const b of document.querySelectorAll("[data-mtab-btn]")) b.classList.toggle("active", b === btn);
-      });
+      btn.addEventListener("click", () => selectTab(btn.dataset.mtabBtn));
     }
   }
   for (const t of ["report", "sent", "changes", "session", "log"]) {
@@ -1145,8 +1281,19 @@
 
   D.run = {
     load: loadRunView,
+    refresh: refreshStateOnly,
     getState: () => state,
-    closeSSE: () => { clearTimeout(connTimer); if (es) { es.close(); es = null; } },
+    planChanged: () => { if (state?.status === "idle") renderNextBanner(); },
+    closeSSE: () => {
+      ++stateSeq;
+      D.monitor.reset();
+      D.liveConsole?.close();
+      D.planProgress.reset();
+      clearTimeout(connTimer);
+      clearTimeout(refreshTimer);
+      refreshTimer = null;
+      if (es) { es.close(); es = null; }
+    },
     openDrawerTab,
     buildRoundGroups,
     buildStageTimeline,

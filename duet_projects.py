@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from duet_core.projects.envdetect import (  # noqa: F401
+    EFFORT_LEVELS,
     ENV_CACHE_MAX_ENTRIES,
     ENV_CACHE_TTL_SEC,
     KNOWN_CLI_ORDER,
@@ -14,6 +15,7 @@ from duet_core.projects.envdetect import (  # noqa: F401
     PERMISSION_PRESETS,
     PRESET_INFO,
     detect_env,
+    detect_planners,
     discover_agent_models,
     discover_models_agy,
     discover_models_claude,
@@ -28,6 +30,7 @@ from duet_core.projects.plans import (  # noqa: F401
     plan_outline,
     read_plan,
     rename_plan,
+    verification_path,
     write_plan,
 )
 from duet_core.projects.project_config import (  # noqa: F401
@@ -48,6 +51,7 @@ from duet_core.projects.project_config import (  # noqa: F401
 )
 from duet_core.projects.readers import (  # noqa: F401
     list_history,
+    read_blocked_info,
     read_blocked_tail,
     read_changes,
     read_diff,
@@ -79,11 +83,13 @@ from duet_core.projects.store import (  # noqa: F401
     list_dirs,
     load_projects,
     load_settings,
+    project_directory_id,
     project_id_for,
     record_recent_model,
     register_project,
     save_settings,
     unregister_project,
+    validate_planner,
 )
 
 __all__ = [
@@ -109,6 +115,7 @@ __all__ = [
     "create_project",
     "delete_plan",
     "detect_env",
+    "detect_planners",
     "discover_agent_models",
     "discover_models_agy",
     "discover_models_claude",
@@ -130,6 +137,7 @@ __all__ = [
     "mask_env",
     "merge_env",
     "plan_outline",
+    "project_directory_id",
     "project_id_for",
     "read_blocked_tail",
     "read_changes",
@@ -153,7 +161,9 @@ __all__ = [
     "run_preflight",
     "save_settings",
     "unregister_project",
+    "validate_planner",
     "write_config",
+    "verification_path",
     "write_plan",
     "write_prompt",
 ]

@@ -6,7 +6,7 @@ import json
 import re
 from pathlib import Path
 
-from ..common import ALIAS, ROLES
+from ..common import ALIAS, ROLES, DuetError
 from ..events import read_events
 from ..gitops import git_diff_trees, git_file_diff, git_snapshot_tree
 from ..state import load_state
@@ -14,8 +14,37 @@ from .store import HIST_ID_RE, ROUND_FILE_RE, StoreError, is_git_repo
 
 MAX_RAW_LOG_READ_BYTES = 2 * 1024 * 1024
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+_RAW_HEADER_RE = re.compile(r"\n(?=### \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \$ )")
 
 # ──────────────────────── 日志 / 会话 / 改动 / 历史 ────────────────────────
+
+
+def _is_raw_error_line(ln: str, in_stderr: bool) -> bool:
+    if in_stderr:
+        return True
+    s = ln.strip()
+    if s.startswith("{"):
+        try:
+            ev = json.loads(s)
+        except ValueError:
+            ev = None
+        if isinstance(ev, dict):
+            if ev.get("event") == "result":
+                r = ev.get("result") if isinstance(ev.get("result"), dict) else {}
+                st = r.get("status")
+                return bool(r.get("error") or (st is not None and st not in ("success", "SUCCESS")))
+            if ev.get("event") == "step_update":
+                su = ev.get("step_update") if isinstance(ev.get("step_update"), dict) else {}
+                return su.get("state") in ("ERROR", "FAILED")
+            if ev.get("event") == "init":
+                return False
+            if ev.get("type") in ("error", "turn.failed") or ev.get("is_error") or ev.get("error"):
+                return True
+            st = ev.get("status")
+            if st is not None and st not in ("success", "SUCCESS"):
+                return True
+            return False
+    return any(k in ln.lower() for k in ("error", "traceback", "exception", "failed", "退出码"))
 
 
 def read_raw_log(dd: Path, role: str, lines: int = 400) -> dict:
@@ -37,8 +66,8 @@ def read_raw_log(dd: Path, role: str, lines: int = 400) -> dict:
         nl = content.find("\n")
         if nl >= 0:
             content = content[nl + 1 :]
-    parts = content.split("\n### ")
-    last_block = ("### " + parts[-1]) if len(parts) > 1 else content
+    parts = _RAW_HEADER_RE.split(content)
+    last_block = parts[-1] if parts else content
     all_lines = last_block.splitlines()
     tail = all_lines[-lines:]
     err_lines: list[str] = []
@@ -47,7 +76,7 @@ def read_raw_log(dd: Path, role: str, lines: int = 400) -> dict:
         if ln.strip() == "[stderr]":
             in_stderr = True
             err_lines.append(ln)
-        elif in_stderr or any(k in ln.lower() for k in ("error", "traceback", "exception", "failed", "退出码")):
+        elif _is_raw_error_line(ln, in_stderr):
             err_lines.append(ln)
     return {
         "role": r,
@@ -95,12 +124,26 @@ def read_session(dd: Path, role: str) -> dict:
     return {"role": r, "messages": msgs}
 
 
-def read_blocked_tail(dd: Path, role: str | None, max_lines: int = 20) -> str:
+_BLOCKED_SECTION_RE = re.compile(
+    r"^\s{0,3}#{2,4}\s*(?:需要人类决策|待人类决策|需要人工决策|人工决策|人类决策|待人工确认)\s*$"
+)
+_MD_HEADING_RE = re.compile(r"^\s{0,3}#{1,4}\s+\S")
+_MARKER_LINE_RE = re.compile(r"^\s*[`*_>#\-\s]*(?:PLAN_DONE|PLAN_REOPEN|PLAN_ACTIVE|VERDICT|STATUS)\s*[:：]", re.I)
+_DECISION_CUE_RE = re.compile(
+    r"(?:提请人类|需要人类|需人类|必须由人类|人类决策|人类批复|待批复|请人类|人工决策|人工授权|授权项|待决策)"
+)
+_FILE_LINK_RE = re.compile(r"\[([^\]]+)\]\(file://[^)]+\)")
+_REPLY_HINT_RE = re.compile(r"回复\s*[「“\"`]([^」”\"`\n]{1,24})[」”\"`]")
+_HANDOFF_FENCE_RE = re.compile(r"(?:^|\n)[^\n]*健康交接[^\n]*\n\s*```[^\n]*\n[\s\S]*?\[WORKSPACE-HEALTH-HANDOFF\][\s\S]*?```", re.M)
+_HANDOFF_BLOCK_ONLY_RE = re.compile(r"\n?\s*```[^\n]*\n[\s\S]*?\[WORKSPACE-HEALTH-HANDOFF\][\s\S]*?```", re.M)
+
+
+def _latest_role_report(dd: Path, role: str | None) -> Path | None:
     if not role:
-        return ""
+        return None
     rdir = dd / "rounds"
     if not rdir.is_dir():
-        return ""
+        return None
     evs = [e for e in read_events(dd) if e.get("type") == "turn_finished" and e.get("role") == role]
     target = (rdir / evs[-1]["report"]) if evs and evs[-1].get("report") else None
     if not target or not target.is_file():
@@ -109,10 +152,121 @@ def read_blocked_tail(dd: Path, role: str | None, max_lines: int = 20) -> str:
             key=lambda x: x.stat().st_mtime,
         )
         target = cands[-1] if cands else None
-    if not target or not target.is_file():
+    return target if (target and target.is_file()) else None
+
+
+def read_blocked_tail(dd: Path, role: str | None, max_lines: int = 20) -> str:
+    target = _latest_role_report(dd, role)
+    if not target:
         return ""
     lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
     return "\n".join(lines[-max_lines:])
+
+
+def _strip_blocked_noise(text: str) -> str:
+    cleaned = _HANDOFF_FENCE_RE.sub("", text)
+    cleaned = _HANDOFF_BLOCK_ONLY_RE.sub("", cleaned)
+    out_lines = [ln for ln in cleaned.splitlines() if not _MARKER_LINE_RE.match(ln)]
+    while out_lines and not out_lines[-1].strip():
+        out_lines.pop()
+    return "\n".join(out_lines)
+
+
+def _extract_quick_replies(text: str) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _REPLY_HINT_RE.finditer(text or ""):
+        cand = m.group(1).strip()
+        if cand and cand not in seen and len(cand) <= 20:
+            seen.add(cand)
+            out.append(cand)
+            if len(out) >= 4:
+                break
+    return out
+
+
+def _extract_decision_blocks(cleaned: str) -> str:
+    """从传统验证/实施报告中定位含人类决策/授权关键词的条目块，避免截取末尾无关日志。"""
+    lines = cleaned.splitlines()
+    # 1. 优先提取显式「### 需要人类决策」章节
+    for i, ln in enumerate(lines):
+        if _BLOCKED_SECTION_RE.match(ln):
+            sec: list[str] = []
+            for j in range(i + 1, len(lines)):
+                if _MD_HEADING_RE.match(lines[j]):
+                    break
+                sec.append(lines[j])
+            body = "\n".join(sec).strip()
+            if body:
+                return body
+
+    # 2. 次选：定位带有决策/批复/授权关键词的列表块（保留其缩进子项），跳过外层「问题清单」容器以直达具体决策段
+    bullet_re = re.compile(r"^(\s*)(?:[-*+]|\d+\.)\s+")
+    container_re = re.compile(r"^\s*[-*+]\s*(?:问题清单|对实施者回应的评估)")
+    candidates: list[tuple[int, int, str]] = []
+    i = 0
+    while i < len(lines):
+        m = bullet_re.match(lines[i])
+        if m and _DECISION_CUE_RE.search(lines[i]) and not container_re.match(lines[i]):
+            base_indent = len(m.group(1).replace("\t", "  "))
+            blk = [lines[i].lstrip()]
+            j = i + 1
+            while j < len(lines):
+                nxt = lines[j]
+                if not nxt.strip():
+                    blk.append("")
+                    j += 1
+                    continue
+                if _MD_HEADING_RE.match(nxt):
+                    break
+                nm = bullet_re.match(nxt)
+                nxt_indent = len(nxt[: len(nxt) - len(nxt.lstrip())].replace("\t", "  "))
+                if nxt_indent <= base_indent and (nm or not nxt.startswith(" ")):
+                    break
+                rel = nxt[min(len(nxt) - len(nxt.lstrip()), base_indent) :]
+                blk.append(rel)
+                j += 1
+            text_blk = "\n".join(blk).strip()
+            if text_blk:
+                score = 0
+                if "\n" in text_blk:
+                    score += 3
+                if re.search(r"(?:可选方案|待批复选项|最小授权项|请人类批复|提请人类|授权\s*1|方案\s*[AB1])", text_blk):
+                    score += 4
+                if _REPLY_HINT_RE.search(text_blk):
+                    score += 2
+                candidates.append((score, i, text_blk))
+            i = j
+            continue
+        i += 1
+    if candidates:
+        candidates.sort(key=lambda x: (x[0], x[1]))
+        return candidates[-1][2]
+
+    # 3. 兜底：返回去噪后的最后 15 行非空正文
+    meaningful = [ln for ln in lines if ln.strip() and not ln.strip().startswith("- 测试变更：")]
+    return "\n".join(meaningful[-15:]).strip()
+
+
+def read_blocked_info(dd: Path, role: str | None) -> dict | None:
+    target = _latest_role_report(dd, role)
+    if not target:
+        return None
+    raw = target.read_text(encoding="utf-8", errors="replace")
+    cleaned = _strip_blocked_noise(raw)
+    structured = any(_BLOCKED_SECTION_RE.match(ln) for ln in cleaned.splitlines())
+    summary = _extract_decision_blocks(cleaned)
+    # 浏览器无法从 http:// 打开 file:// 链接，精简为行内代码展示文件名，减少视觉噪音
+    summary = _FILE_LINK_RE.sub(r"`\1`", summary)
+    if len(summary) > 2400:
+        summary = summary[:2400].rstrip() + "\n\n…（完整内容请点击「查看完整报告」）"
+    quick_replies = _extract_quick_replies(summary)
+    return {
+        "summary": summary,
+        "structured": structured,
+        "quick_replies": quick_replies,
+        "report_file": target.name,
+    }
 
 
 def read_changes(workdir: Path, st: dict | None, label: str = "all") -> dict:
@@ -185,7 +339,10 @@ def list_history(dd: Path) -> list[dict]:
                 continue
             except (OSError, ValueError):
                 pass
-        st = load_state(d)
+        try:
+            st = load_state(d)
+        except (DuetError, OSError, ValueError):
+            st = None
         evs = read_events(d)
         items.append(
             {
@@ -208,7 +365,10 @@ def list_history(dd: Path) -> list[dict]:
 
 def read_history_state(dd: Path, hid: str) -> dict:
     d = _archive_dir(dd, hid)
-    st = load_state(d) or {}
+    try:
+        st = load_state(d) or {}
+    except (DuetError, OSError, ValueError):
+        st = {}
     rdir = d / "rounds"
     rfiles = sorted(p.name for p in rdir.glob("*.md") if p.is_file() and not p.name.endswith(".in.md")) if rdir.is_dir() else []
     return {

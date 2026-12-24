@@ -1,12 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256">
-  <rect width="64" height="64" rx="16" fill="#d97757"/>
-  <!-- Upper & lower left wing bars forming subtle T with the primary track -->
-  <path d="M22.5 13.5 H44 L41.8 18.8 H20.2 Z" fill="#f5d2c0" opacity=".92"/>
-  <path d="M18.8 22.4 H32.2 L30.2 27.6 H16.5 Z" fill="#f5d2c0" opacity=".92"/>
-  <!-- Primary track (Implementer) -->
-  <path d="M9.5 49.5 L23 37.6 C26.6 34.4 28.2 29.8 30.2 24.4 C32.6 17.6 37 13.5 45.2 13.5 L43 18.8 C38.6 18.8 36 21.4 34 26.8 C31.7 33 29.8 38.2 25.4 42 L13.2 53 Z" fill="#faf9f5"/>
-  <!-- Companion parallel track (Verifier) -->
-  <path d="M17.5 53 L28.4 43.3 C32.4 39.7 34.2 35 36.2 29.6 C38 24.6 40.6 22.4 46.5 22.4 H50.8 L48.6 27.6 H46.5 C43.3 27.6 41.8 28.9 40.3 32.9 C38 39 36 43.8 31.4 47.9 L25.6 53 Z" fill="#f5d2c0" opacity=".95"/>
-  <!-- Synchronized progress node -->
-  <circle cx="51.2" cy="16.1" r="3.1" fill="#faf9f5"/>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     viewBox="0 0 100 100" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">双轨同行 · Tandem — 双燕逐星</title>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      #lead { fill: #D1D2FF }
+      #reply { fill: #8578FF }
+      #star { fill: #FFD550 }
+    }
+  </style>
+  <defs>
+    <path id="swift" fill-rule="evenodd"
+          d="M4 61C0 41 7 24 23 12Q18 19 18 27C28 8 48 0 67 4Q52 7 42 17C59 10 74 13 80 24Q88 27 92 32Q78 32 66 38C55 26 42 27 30 41C18 55 11 59 4 61Z
+             M72 24.5A4 4 0 0 1 64 24.5A4 4 0 0 1 72 24.5Z"/>
+  </defs>
+  <use id="lead" xlink:href="#swift" fill="#202047"/>
+  <use id="reply" xlink:href="#swift" fill="#5C4BF4" transform="rotate(180 50 50)"/>
+  <path id="star" fill="#FFAB00" d="M50 35C52 44 56 48 65 50C56 52 52 56 50 65C48 56 44 52 35 50C44 48 48 44 50 35Z"/>
 </svg>

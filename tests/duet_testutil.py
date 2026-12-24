@@ -69,6 +69,21 @@ ISOLATED_DUET_HOME = _isolate_duet_home()
 # ───────────────────────── 假项目与假 agent 环境 ─────────────────────────
 
 
+@contextlib.contextmanager
+def planner_cli(directory: Path):
+    """Expose only the synthetic planner to tests requesting a project analysis."""
+    bins = directory / "test-cli"
+    bins.mkdir()
+    (bins / "codex").symlink_to(FAKE_CODEX)
+    (bins / "claude").symlink_to(FAKE_CLAUDE)
+    old_path = os.environ["PATH"]
+    os.environ["PATH"] = str(bins) + os.pathsep + old_path
+    try:
+        yield {"cli": "codex", "model": "qa-planner"}
+    finally:
+        os.environ["PATH"] = old_path
+
+
 def fake_project_config(**overrides) -> dict:
     cfg = {
         "implementer": {"cli": "claude", "bin": str(FAKE_CLAUDE), "model": "", "args": []},
@@ -192,7 +207,9 @@ class SSECollector:
     path 默认是单项目路由 /api/events；多项目路由传 path="/api/p/<pid>/events"。
     """
 
-    def __init__(self, port: int, token: str, since: int = 0, last_event_id: str | None = None, path: str = "/api/events"):
+    def __init__(self, port: int, token: str, since: int = 0, last_event_id: str | None = None,
+                 path: str = "/api/events", monitor: bool = False):
+        self.monitor = monitor
         self.port, self.token, self.since, self.last_event_id = port, token, since, last_event_id
         self.path = path
         self.frames: list[dict] = []
@@ -213,7 +230,8 @@ class SSECollector:
         if self.last_event_id is not None:
             hdrs["Last-Event-ID"] = self.last_event_id
         try:
-            conn.request("GET", f"{self.path}?token={self.token}&since={self.since}", headers=hdrs)
+            extra = "&monitor=1" if self.monitor else ""
+            conn.request("GET", f"{self.path}?token={self.token}&since={self.since}{extra}", headers=hdrs)
             resp = conn.getresponse()
             if resp.status != 200:
                 return

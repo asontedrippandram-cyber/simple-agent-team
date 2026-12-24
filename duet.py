@@ -49,6 +49,11 @@ from duet_core.common import (  # noqa: F401
     fmt_k,
     fmt_usage,
     out,
+    safe_exists,
+    safe_is_dir,
+    safe_is_file,
+    search_path,
+    which,
 )
 from duet_core.engine import (  # noqa: F401
     Team,
@@ -88,6 +93,7 @@ from duet_core.state import (  # noqa: F401
     load_config,
     load_state,
     new_state,
+    with_verification,
     parse_stages,
     prompt_file,
     read_note,
@@ -154,6 +160,7 @@ __all__ = [
     "load_state",
     "main",
     "new_state",
+    "with_verification",
     "out",
     "parse_stages",
     "pid_alive",

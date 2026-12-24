@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 import os
 import re
+import selectors
 import shlex
-import shutil
 import signal
 import subprocess
 import threading
@@ -14,7 +15,8 @@ import time
 import uuid
 from pathlib import Path
 
-from .common import Cancelled, die, extract_detail
+from .common import Cancelled, die, extract_detail, search_path, which
+from .live_stream import normalize_event
 
 # 各 CLI 的默认权限参数（可在 .duet/config.json 的 args 中覆盖）
 CLI_DEFAULT_ARGS = {
@@ -61,22 +63,52 @@ def _kill_proc_group(p: subprocess.Popen | None, pgid: int | None = None, grace:
         pass
 
 
+def _progress_messages(ev: dict):
+    """Use only visible assistant messages, never tool arguments, tool results or reasoning."""
+    kind = ev.get("type")
+    if kind == "assistant" and isinstance(ev.get("message"), dict):
+        for part in ev["message"].get("content") or []:
+            if isinstance(part, dict) and part.get("type") == "text":
+                yield part.get("text")
+    elif kind == "item.completed" and isinstance(ev.get("item"), dict) and ev["item"].get("type") == "agent_message":
+        yield ev["item"].get("text")
+    elif kind == "message" and ev.get("role") == "assistant":
+        yield ev.get("content")
+    elif kind == "text":
+        part = ev.get("part") if isinstance(ev.get("part"), dict) else {}
+        yield part.get("text") or ev.get("text")
+    elif ev.get("event") == "step_update":
+        su = ev.get("step_update") if isinstance(ev.get("step_update"), dict) else {}
+        if su.get("step_type") == "agent_response" and su.get("text_delta"):
+            yield su.get("text_delta")
+    elif ev.get("event") == "result":
+        r = ev.get("result") if isinstance(ev.get("result"), dict) else {}
+        if r.get("response"):
+            yield r.get("response")
+
+
 class Agent:
     cli = ""
+    streams_output = True
 
     def __init__(self, role, spec, workdir: Path, duet_dir: Path, timeout: int):
         self.role, self.workdir, self.duet_dir, self.timeout = role, workdir, duet_dir, timeout
         self.bin = spec.get("bin") or self.cli
         self.model = spec.get("model") or ""
+        self.effort = str(spec.get("effort") or "").strip()
         self.env = {str(k): str(v) for k, v in (spec.get("env") or {}).items()} if isinstance(spec.get("env"), dict) else {}
         args = spec.get("args")
         self.args = list(CLI_DEFAULT_ARGS.get(self.cli, [])) if args is None else list(args)
         self._proc_lock = threading.Lock()
         self.proc: subprocess.Popen | None = None
+        self._started_at = self._output_at = 0.0
+        self._output_lines = 0
         self._pgid: int | None = None
         self._cancelled = False
-        if not shutil.which(self.bin):
+        resolved = which(self.bin)
+        if not resolved:
             die(f"找不到 {self.bin}，请先安装或在 config 中设置 bin")
+        self.bin = resolved
 
     def command(self, session, prompt):  # -> (cmd, session, prompt_via_stdin)
         raise NotImplementedError
@@ -99,8 +131,20 @@ class Agent:
         with self._proc_lock:
             self._cancelled = False
 
+    def process_snapshot(self) -> dict | None:
+        """Only expose metadata about a live invocation, never its input or raw output."""
+        with self._proc_lock:
+            if self.proc is None or self.proc.poll() is not None:
+                return None
+            return {
+                "pid": self.proc.pid, "started_at": self._started_at, "timeout": self.timeout,
+                "output_at": self._output_at, "lines": self._output_lines,
+                "streaming": self.streams_output,
+            }
+
     def run(
-        self, prompt, session, on_activity=None, stop_event: threading.Event | None = None, full_text_path: Path | None = None
+        self, prompt, session, on_activity=None, stop_event: threading.Event | None = None,
+        full_text_path: Path | None = None, on_progress=None, on_live=None,
     ):
         cmd, session, via_stdin = self.command(session, prompt)
         if not via_stdin and full_text_path is not None and len(prompt.encode("utf-8")) > MAX_ARG_PROMPT_BYTES:
@@ -123,25 +167,25 @@ class Agent:
                 raise Cancelled()
         with open(raw_path, "a", encoding="utf-8") as raw:
             raw.write(f"\n### {time.strftime('%Y-%m-%d %H:%M:%S')} $ {shlex.join(shown)}\n")
-            proc_env = None
+            raw.flush()
+            proc_env = os.environ.copy()
+            proc_env["PATH"] = search_path()
             if self.env:
-                proc_env = os.environ.copy()
                 proc_env.update(self.env)
             p = subprocess.Popen(
                 cmd,
                 cwd=self.workdir,
                 env=proc_env,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 stdin=subprocess.PIPE if via_stdin else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                bufsize=1,
                 start_new_session=True,
             )
             with self._proc_lock:
                 self.proc = p
+                self._started_at = time.time()
+                self._output_at = 0.0
+                self._output_lines = 0
                 self._pgid = p.pid
                 already_cancelled = self._cancelled or bool(stop_event and stop_event.is_set())
             if already_cancelled:
@@ -157,35 +201,103 @@ class Agent:
                     self.proc = None
                     self._pgid = None
                 raise Cancelled()
-            te = threading.Thread(target=lambda: errs.extend(p.stderr), daemon=True)
+
+            def read_stderr():
+                try:
+                    raw_err = p.stderr.read()
+                    if raw_err:
+                        errs.append(raw_err.decode("utf-8", errors="replace"))
+                except (OSError, ValueError):
+                    pass
+
+            te = threading.Thread(target=read_stderr, daemon=True)
             te.start()
+            t_feed = None
             if via_stdin:
+                prompt_bytes = prompt.encode("utf-8")
 
                 def feed():
                     try:
-                        p.stdin.write(prompt)
-                        p.stdin.close()
-                    except (BrokenPipeError, OSError):
+                        p.stdin.write(prompt_bytes)
+                        p.stdin.flush()
+                    except (BrokenPipeError, OSError, ValueError):
                         pass
+                    finally:
+                        try:
+                            p.stdin.close()
+                        except (OSError, ValueError):
+                            pass
 
-                threading.Thread(target=feed, daemon=True).start()
+                t_feed = threading.Thread(target=feed, daemon=True)
+                t_feed.start()
             timer = threading.Timer(self.timeout, lambda: (killed.append(1), _kill_proc_group(p, pgid=p.pid, grace=0.1)))
             timer.daemon = True
             timer.start()
+
+            def handle_line(line: str) -> None:
+                with self._proc_lock:
+                    self._output_at = time.time()
+                    self._output_lines += 1
+                raw.write(line)
+                raw.flush()
+                lines.append(line)
+                s = line.strip()
+                if s.startswith("{"):
+                    try:
+                        ev = json.loads(s)
+                    except ValueError:
+                        if on_live and s:
+                            on_live({"kind": "text", "text": line})
+                        return
+                    if isinstance(ev, dict):
+                        self.on_event(ev, res, on_activity)
+                        if on_live:
+                            for live_item in normalize_event(self.cli, ev):
+                                on_live(live_item)
+                        if on_progress and "PLAN_ACTIVE" in line:
+                            for message in _progress_messages(ev):
+                                if isinstance(message, str):
+                                    on_progress(message)
+                elif on_live and s:
+                    on_live({"kind": "text", "text": line})
+
+            sel = selectors.DefaultSelector()
+            stdout_fd = p.stdout.fileno()
+            sel.register(stdout_fd, selectors.EVENT_READ)
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            buf = ""
             try:
-                for line in p.stdout:
-                    raw.write(line)
-                    raw.flush()
-                    lines.append(line)
-                    s = line.strip()
-                    if s.startswith("{"):
+                while True:
+                    ready = sel.select(timeout=0.2)
+                    if ready:
+                        chunk = os.read(stdout_fd, 65536)
+                        if not chunk:
+                            break
+                        buf += decoder.decode(chunk)
+                        while "\n" in buf:
+                            ln, buf = buf.split("\n", 1)
+                            handle_line(ln + "\n")
+                        continue
+                    # No data ready for 0.2s: if main process already exited (e.g. killed/timed out
+                    # or exited while a setsid grandchild kept stdout open), stop waiting.
+                    if p.poll() is not None:
+                        break
+                    with self._proc_lock:
+                        stopped_now = self._cancelled or bool(stop_event and stop_event.is_set())
+                    if (killed or stopped_now) and p.poll() is not None:
+                        break
+                tail = buf + decoder.decode(b"", final=True)
+                if tail:
+                    handle_line(tail)
+                if p.poll() is None:
+                    try:
+                        p.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        _kill_proc_group(p, pgid=p.pid, grace=0.1)
                         try:
-                            ev = json.loads(s)
-                        except ValueError:
-                            continue
-                        if isinstance(ev, dict):
-                            self.on_event(ev, res, on_activity)
-                p.wait()
+                            p.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            pass
             except BaseException:
                 _kill_proc_group(p, pgid=p.pid, grace=0.1)
                 try:
@@ -194,21 +306,34 @@ class Agent:
                     pass
                 raise
             finally:
+                sel.close()
                 timer.cancel()
                 with self._proc_lock:
                     was_cancelled = self._cancelled or bool(stop_event and stop_event.is_set())
                     pgid = self._pgid
                     self.proc = None
                     self._pgid = None
-            te.join(timeout=3)
-            for s in (p.stdin, p.stdout, p.stderr):
-                if s:
-                    try:
-                        s.close()
-                    except OSError:
-                        pass
+                if t_feed is not None:
+                    t_feed.join(timeout=1)
+                te.join(timeout=1.5)
+                # Only close streams that are not owned by a still-blocked daemon thread
+                close_list = [p.stdout]
+                if not te.is_alive():
+                    close_list.append(p.stderr)
+                if not via_stdin and p.stdin:
+                    close_list.append(p.stdin)
+                for s in close_list:
+                    if s:
+                        try:
+                            s.close()
+                        except (OSError, ValueError):
+                            pass
             if errs:
-                raw.write("[stderr]\n" + "".join(errs))
+                err_txt = "".join(errs)
+                raw.write("[stderr]\n" + err_txt)
+                raw.flush()
+                if on_live:
+                    on_live({"kind": "stderr", "text": err_txt[-8000:]})
         if was_cancelled:
             _kill_proc_group(p, pgid=pgid, grace=0.05)
             raise Cancelled()
@@ -231,12 +356,15 @@ class Claude(Agent):
     def command(self, session, prompt):
         cmd = [self.bin, "-p", "--output-format", "stream-json", "--verbose"]
         if session:
+            self._pending_session = None
             cmd += ["--resume", session]
         else:
-            session = str(uuid.uuid4())
-            cmd += ["--session-id", session]
+            self._pending_session = str(uuid.uuid4())
+            cmd += ["--session-id", self._pending_session]
         if self.model:
             cmd += ["--model", self.model]
+        if self.effort:
+            cmd += ["--effort", self.effort]
         return cmd + self.args, session, True
 
     def on_event(self, ev, res, on_activity):
@@ -251,10 +379,10 @@ class Claude(Agent):
                 res["error"] = ev.get("result") or ev.get("subtype") or "claude 报告错误"
             else:
                 res["_completed"] = True
+                res["session"] = ev.get("session_id") or res["session"] or getattr(self, "_pending_session", None)
             u = ev.get("usage") or {}
             i, cr, cc = (u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
             res["usage"] = {"in": i + cr + cc, "cached": cr, "out": u.get("output_tokens") or 0}
-            res["session"] = ev.get("session_id") or res["session"]
 
 
 class Codex(Agent):
@@ -267,6 +395,8 @@ class Codex(Agent):
         cmd = [self.bin, "exec"] + (["resume"] if session else []) + ["--json", "--skip-git-repo-check", "-o", str(self.last)]
         if self.model:
             cmd += ["-m", self.model]
+        if self.effort:
+            cmd += ["--effort", self.effort]
         cmd += self.args
         if session:
             cmd.append(session)
@@ -283,6 +413,8 @@ class Codex(Agent):
                 res["text"] = it.get("text") or ""
             elif k == "command_execution" and t == "item.started" and on_activity:
                 on_activity("$", extract_detail({"command": it.get("command", "")}))
+            elif k == "command_execution" and t == "item.completed" and on_activity and isinstance(it.get("exit_code"), int):
+                on_activity(f"exit {it['exit_code']}", extract_detail({"command": it.get("command", "")}))
             elif k == "file_change" and t == "item.completed" and on_activity:
                 paths = ", ".join(c.get("path", "") for c in it.get("changes") or [])
                 on_activity("edit", extract_detail({"paths": paths}))
@@ -307,31 +439,91 @@ class Codex(Agent):
 
 class Agy(Agent):
     cli = "agy"
+    streams_output = True
 
     def command(self, session, prompt):
-        cmd = [self.bin, "--output-format", "json"]
+        cmd = [self.bin, "--output-format", "stream-json"]
         if session:
             cmd += ["--conversation", session]
         if self.model:
             cmd += ["--model", self.model]
+        if self.effort:
+            cmd += ["--effort", self.effort]
         return cmd + self.args + ["-p=" + prompt], session, False
 
-    def finish(self, stdout_text, res):
-        i = stdout_text.find("{")
-        try:
-            ev = json.loads(stdout_text[i:]) if i >= 0 else {}
-        except ValueError:
-            res["error"] = res["error"] or "无法解析 agy 输出"
-            return
-        res["session"] = ev.get("conversation_id") or res["session"]
-        res["text"] = (ev.get("response") or "").strip()
-        if ev.get("status") not in (None, "SUCCESS"):
-            res["error"] = f"agy status={ev.get('status')}"
+    def _apply_result(self, r: dict, res: dict) -> None:
+        res["session"] = r.get("conversation_id") or res["session"]
+        chunks_txt = "".join(res.get("_chunks") or []).strip()
+        resp = (r.get("response") or "").strip()
+        res["text"] = resp or chunks_txt
+        if r.get("status") not in (None, "SUCCESS"):
+            detail = str(r.get("error") or "").strip()
+            res["error"] = f"agy: {detail}" if detail else f"agy status={r.get('status')}"
         elif res["text"]:
             res["_completed"] = True
-        u = ev.get("usage") or {}
-        inp, cr = u.get("input_tokens") or 0, u.get("cache_read_tokens") or 0
-        res["usage"] = {"in": inp if inp >= cr else inp + cr, "cached": cr, "out": u.get("output_tokens") or 0}
+        u = r.get("usage") or {}
+        if isinstance(u, dict) and u:
+            inp, cr = u.get("input_tokens") or 0, u.get("cache_read_tokens") or 0
+            res["usage"] = {"in": inp if inp >= cr else inp + cr, "cached": cr, "out": u.get("output_tokens") or 0}
+
+    def on_event(self, ev, res, on_activity):
+        etype = ev.get("event")
+        if etype == "init":
+            if ev.get("conversation_id"):
+                res["session"] = ev["conversation_id"]
+        elif etype == "step_update":
+            su = ev.get("step_update") if isinstance(ev.get("step_update"), dict) else {}
+            if su.get("conversation_id") and not res["session"]:
+                res["session"] = su["conversation_id"]
+            st_type = su.get("step_type")
+            if st_type == "tool" and su.get("state") == "ACTIVE" and on_activity:
+                ti = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+                tname = str(su.get("tool_name") or ti.get("name") or "tool")
+                on_activity(tname, extract_detail(ti.get("parameters") or {}))
+            elif st_type == "agent_response" and su.get("text_delta"):
+                res.setdefault("_chunks", []).append(str(su["text_delta"]))
+        elif etype == "result":
+            r = ev.get("result") if isinstance(ev.get("result"), dict) else ev
+            self._apply_result(r, res)
+
+    def finish(self, stdout_text, res):
+        chunks_txt = "".join(res.pop("_chunks", None) or []).strip()
+        if res.get("_completed") or res.get("error"):
+            return
+        ev = None
+        dec = json.JSONDecoder()
+        # Scan backwards for the last valid JSON object (supports both stream-json result and legacy --output-format json)
+        end_trimmed = len(stdout_text.rstrip())
+        pos = end_trimmed
+        while True:
+            idx = stdout_text.rfind("{", 0, pos)
+            if idx < 0:
+                break
+            try:
+                obj, end = dec.raw_decode(stdout_text, idx)
+                if isinstance(obj, dict):
+                    if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
+                        ev = obj["result"]
+                        break
+                    if any(k in obj for k in ("response", "status", "conversation_id")):
+                        if ev is None or end >= end_trimmed:
+                            ev = obj
+                        if end >= end_trimmed:
+                            break
+            except ValueError:
+                pass
+            pos = idx
+        if ev is None:
+            if chunks_txt:
+                res["text"] = chunks_txt
+                res["_completed"] = True
+                return
+            res["error"] = res["error"] or "无法解析 agy 输出（未返回有效 JSON）"
+            return
+        self._apply_result(ev, res)
+        if not res["text"] and chunks_txt and not res["error"]:
+            res["text"] = chunks_txt
+            res["_completed"] = True
 
 
 class OpenCode(Agent):
@@ -342,7 +534,8 @@ class OpenCode(Agent):
         if session:
             cmd += ["--session", session]
         if self.model:
-            cmd += ["--model", self.model]
+            model_arg = self.model if ("#" in self.model or not self.effort) else f"{self.model}#{self.effort}"
+            cmd += ["--model", model_arg]
         return cmd + self.args + [prompt], session, False
 
     def on_event(self, ev, res, on_activity):
@@ -355,25 +548,38 @@ class OpenCode(Agent):
             txt = part.get("text") or ev.get("text") or ""
             if txt:
                 chunks = res.setdefault("_chunks", [])
+                if res.pop("_need_nl", False) and chunks and not chunks[-1].endswith("\n") and not txt.startswith("\n"):
+                    chunks.append("\n")
                 chunks.append(txt)
                 res["text"] = "".join(chunks).strip()
-        elif (t == "tool_use" or part.get("type") == "tool") and on_activity:
-            name = part.get("tool") or part.get("name") or ev.get("tool") or "tool"
-            state = part.get("state") if isinstance(part.get("state"), dict) else {}
-            inp = state.get("input") or part.get("input") or {}
-            on_activity(str(name), extract_detail(inp))
+        elif t == "tool_use" or part.get("type") == "tool":
+            if res.get("_chunks"):
+                res["_need_nl"] = True
+            if on_activity:
+                name = part.get("tool") or part.get("name") or ev.get("tool") or "tool"
+                state = part.get("state") if isinstance(part.get("state"), dict) else {}
+                inp = state.get("input") or part.get("input") or {}
+                on_activity(str(name), extract_detail(inp))
         elif t == "step_finish" or part.get("type") == "step-finish":
+            if res.get("_chunks"):
+                res["_need_nl"] = True
             res["_completed"] = True
             tok = part.get("tokens") or ev.get("tokens") or {}
             if isinstance(tok, dict) and tok:
                 cache = tok.get("cache") if isinstance(tok.get("cache"), dict) else {}
-                inp, cr = tok.get("input") or 0, cache.get("read") or 0
-                res["usage"] = {"in": inp + cr, "cached": cr, "out": tok.get("output") or 0}
+                inp, cr, out_t = tok.get("input") or 0, cache.get("read") or 0, tok.get("output") or 0
+                cur = res["usage"] or {"in": 0, "cached": 0, "out": 0}
+                res["usage"] = {
+                    "in": cur["in"] + inp + cr,
+                    "cached": cur["cached"] + cr,
+                    "out": cur["out"] + out_t,
+                }
         elif t == "error":
             res["error"] = str(ev.get("error") or ev.get("message") or ev)
 
     def finish(self, stdout_text, res):
         res.pop("_chunks", None)
+        res.pop("_need_nl", None)
         if not res["text"] and not res["error"]:
             plain = [ln for ln in stdout_text.splitlines() if ln.strip() and not ln.lstrip().startswith("{")]
             if plain:
@@ -395,15 +601,21 @@ class Gemini(Agent):
         t = ev.get("type")
         if t == "init":
             res["session"] = ev.get("session_id") or res["session"]
-        elif t == "tool_use" and on_activity:
-            on_activity(
-                str(ev.get("tool_name") or ev.get("name") or "tool"),
-                extract_detail(ev.get("parameters") or ev.get("input") or {}),
-            )
+        elif t == "tool_use":
+            if res.get("_chunks"):
+                res["_need_nl"] = True
+            if on_activity:
+                on_activity(
+                    str(ev.get("tool_name") or ev.get("name") or "tool"),
+                    extract_detail(ev.get("parameters") or ev.get("input") or {}),
+                )
         elif t == "message" and ev.get("role") == "assistant":
             txt = ev.get("content") or ""
             if txt:
                 chunks = res.setdefault("_chunks", [])
+                need_nl = res.pop("_need_nl", False) or (ev.get("delta") is False)
+                if need_nl and chunks and not chunks[-1].endswith("\n") and not txt.startswith("\n"):
+                    chunks.append("\n")
                 chunks.append(txt)
                 res["text"] = "".join(chunks).strip()
         elif t == "result":
@@ -417,10 +629,11 @@ class Gemini(Agent):
             if isinstance(st, dict) and st:
                 inp = st.get("input_tokens") or st.get("total_tokens") or 0
                 cr = st.get("cached") or st.get("cached_tokens") or 0
-                res["usage"] = {"in": inp, "cached": cr, "out": st.get("output_tokens") or 0}
+                res["usage"] = {"in": inp if inp >= cr else inp + cr, "cached": cr, "out": st.get("output_tokens") or 0}
 
     def finish(self, stdout_text, res):
         res.pop("_chunks", None)
+        res.pop("_need_nl", None)
 
 
 ADAPTERS = {"claude": Claude, "codex": Codex, "agy": Agy, "opencode": OpenCode, "gemini": Gemini}

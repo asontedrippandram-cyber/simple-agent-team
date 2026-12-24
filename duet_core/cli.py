@@ -15,6 +15,8 @@ from .engine import Team, archive
 from .events import ConsoleInteraction, ConsoleSink, EventBus, print_sessions
 from .gitops import exclude_from_git
 from .locking import RunLock, read_lock
+from .projects.plans import list_plans, verification_path
+from .projects.store import StoreError
 from .state import DEFAULT_CONFIG, load_config, load_state, new_state, read_note, resolve_plan
 
 # 是否安静模式（不显示工具调用与报告预览），由 main() 根据命令行参数设置
@@ -46,15 +48,29 @@ def cmd_init(args, wd: Path, dd: Path):
 def cmd_run(args, wd: Path, dd: Path):
     with RunLock(dd, "cli"):
         st = load_state(dd)
+        verify = getattr(args, "verification_plan", None)
         if args.fresh or st is None:
-            if not args.plan:
-                die(f"请指定方案文件：{_cli_prog()} run PLAN.md")
-            plan = resolve_plan(wd, args.plan)
-            if not plan.exists():
+            name = args.plan
+            if not name:
+                matches = list_plans(wd)
+                name = matches["default_plan"]
+                if not name:
+                    die(f"未找到唯一匹配的方案，请指定方案文件：{_cli_prog()} run PLAN.md")
+                verify = verify or matches["plans"][0]["verification"]
+                out(f"自动匹配方案 {name}" + (f" + {verify}" if verify else ""))
+            plan = resolve_plan(wd, name)
+            if not plan.is_file():
                 die(f"方案文件不存在：{plan}")
+            try:
+                verification = verification_path(wd, plan, verify) if verify else None
+                fresh = new_state(plan, verification=verification)
+            except (StoreError, OSError, UnicodeError) as e:
+                die(f"读取方案失败：{e}")
             if st is not None:
                 archive(dd)
-            st = new_state(plan)
+            st = fresh
+        elif verify and str(resolve_plan(wd, verify)) != st.get("verification_plan"):
+            die("续跑使用原验证计划，如需更换请加 --fresh")
         elif args.plan and resolve_plan(wd, args.plan) != Path(st["plan"]).resolve():
             die(f"已有进行中的任务（方案 {st['plan']}）。继续请省略方案参数；重新开始请加 --fresh")
         dd.mkdir(exist_ok=True)
@@ -65,8 +81,9 @@ def cmd_run(args, wd: Path, dd: Path):
         pause_mode = "every" if args.pause else ("stage" if getattr(args, "pause_at_stage", False) else "never")
         team = Team(wd, cfg, st, pause_mode=pause_mode, bus=bus, interaction=ConsoleInteraction())
         note = read_note(args.note)
+        still_blocked = st.get("pending") is None and st.get("blocked_role") and st["phase"] != "bootstrap"
         if note:
-            if st["status"] == "blocked":
+            if st["status"] == "blocked" or still_blocked:
                 team.set_pending(st["blocked_role"], f"【人类回复】\n{note}\n", st["round"], kind="human")
             elif st["phase"] == "bootstrap":
                 st["boot_note"] = note
@@ -156,37 +173,13 @@ def cmd_install_launcher(args, wd: Path, dd: Path):
     py = shlex.quote(sys.executable)
     is_duet_alias = _cli_prog() == "duet.py"
     entry_file = "duet.py" if is_duet_alias else "tandem.py"
-    entry_script = shlex.quote(str(TOOL_DIR / entry_file))
+    tool_dir_q = shlex.quote(str(TOOL_DIR))
     script_body = f"""#!/usr/bin/env bash
 set -euo pipefail
-PORT="${{DUET_PORT:-{port}}}"
-HOST="127.0.0.1"
-URL="http://${{HOST}}:${{PORT}}/#/projects"
-LOG_DIR="${{DUET_HOME:-$HOME/.duet}}"
-mkdir -p "$LOG_DIR"
-
-is_up() {{
-  {py} -c "import socket,sys; s=socket.socket(); s.settimeout(0.4); r=s.connect_ex(('127.0.0.1', int('$PORT'))); s.close(); \
-    sys.exit(0 if r==0 else 1)"
-}}
-
-if ! is_up; then
-  nohup {py} {entry_script} serve --home --host "$HOST" --port "$PORT" --no-open >> "$LOG_DIR/server.log" 2>&1 </dev/null &
-  for _ in $(seq 1 50); do
-    is_up && break
-    sleep 0.1
-  done
-fi
-
-if [ "${{DUET_NO_OPEN:-0}}" = "1" ]; then
-  echo "$URL"
-elif command -v open >/dev/null 2>&1; then
-  open "$URL"
-elif command -v xdg-open >/dev/null 2>&1; then
-  xdg-open "$URL"
-else
-  echo "$URL"
-fi
+export DUET_PORT="${{DUET_PORT:-{port}}}"
+export DUET_ENTRY={shlex.quote(entry_file)}
+cd -P -- {tool_dir_q}
+exec {py} -B -m duet_core.launcher ensure
 """
     if sys.platform == "darwin":
         target_dir = Path(args.dir).expanduser().resolve() if args.dir else (Path.home() / "Applications")
@@ -205,8 +198,9 @@ fi
     desktop_dir.mkdir(parents=True, exist_ok=True)
     desktop = desktop_dir / ("duet.desktop" if is_duet_alias else "tandem.desktop")
     app_name = "Duet" if is_duet_alias else "双轨同行 (Tandem)"
+    escaped_exec = str(launcher).replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
     desktop.write_text(
-        f"[Desktop Entry]\nType=Application\nName={app_name}\nExec={launcher}\nTerminal=false\nCategories=Development;\n",
+        f'[Desktop Entry]\nType=Application\nName={app_name}\nExec="{escaped_exec}"\nTerminal=false\nCategories=Development;\n',
         encoding="utf-8",
     )
     out(f"✔ 已生成启动器：{launcher} 与 {desktop}")
@@ -226,7 +220,8 @@ def main():
 
     sub.add_parser("init", help="在项目中生成 .duet/config.json 与可编辑的提示词")
     p = sub.add_parser("run", help="开始或继续协作")
-    p.add_argument("plan", nargs="?", help="方案文件（首次运行必填）")
+    p.add_argument("plan", nargs="?", help="方案文件（新任务省略时自动匹配）")
+    p.add_argument("--verification-plan", help="关联项目内的验证计划 Markdown 文件")
     p.add_argument("--rounds", type=int, help="实施轮次上限（覆盖配置）")
     p.add_argument("--pause", action="store_true", help="每次转交前暂停，可确认或追加说明")
     p.add_argument("--pause-at-stage", action="store_true", help="仅在阶段切换处暂停")

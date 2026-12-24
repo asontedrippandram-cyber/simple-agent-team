@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import threading
 from pathlib import Path
 
@@ -67,8 +69,91 @@ def extract_detail(inp) -> str:
     if not isinstance(inp, dict):
         return " ".join(str(inp or "").split())[:200]
     d = ""
-    for k in ("command", "file_path", "path", "paths", "pattern", "description", "url"):
+    for k in (
+        "command",
+        "CommandLine",
+        "file_path",
+        "FilePath",
+        "TargetFile",
+        "AbsolutePath",
+        "Path",
+        "path",
+        "paths",
+        "DirectoryPath",
+        "SearchPath",
+        "pattern",
+        "Pattern",
+        "Query",
+        "query",
+        "toolSummary",
+        "description",
+        "url",
+        "Url",
+    ):
         if inp.get(k):
             d = inp[k]
             break
     return " ".join(str(d).split())[:200]
+
+
+def safe_is_dir(p: Path) -> bool:
+    try:
+        return p.is_dir()
+    except OSError:
+        return False
+
+
+def safe_is_file(p: Path) -> bool:
+    try:
+        return p.is_file()
+    except OSError:
+        return False
+
+
+def safe_exists(p: Path) -> bool:
+    try:
+        return p.exists()
+    except OSError:
+        return False
+
+
+def search_path() -> str:
+    """Include common user CLI install locations that macOS Finder's minimal PATH omits."""
+    home = Path.home()
+    folders = [p for p in os.get_exec_path() if os.path.isabs(p)]
+    folders.extend(
+        str(home / d)
+        for d in (
+            ".local/bin",
+            "bin",
+            ".npm-global/bin",
+            ".opencode/bin",
+            ".bun/bin",
+            ".volta/bin",
+            "Library/pnpm",
+            ".local/share/pnpm",
+        )
+    )
+    folders.extend(["/opt/homebrew/bin", "/usr/local/bin"])
+    try:
+        nvm_nodes = home / ".nvm/versions/node"
+        if safe_is_dir(nvm_nodes):
+            folders.extend(str(d) for d in sorted(nvm_nodes.glob("*/bin"), reverse=True))
+    except OSError:
+        pass
+    return os.pathsep.join(dict.fromkeys(folders))
+
+
+def which(bin_name: str, extra_path: str | None = None) -> str | None:
+    """Resolve an executable path, consulting search_path() when no directory separator is given."""
+    if not bin_name:
+        return None
+    if os.path.sep in bin_name or (os.path.altsep and os.path.altsep in bin_name):
+        p = Path(bin_name).expanduser()
+        try:
+            if p.is_file() and os.access(p, os.X_OK):
+                return os.path.abspath(str(p))
+        except OSError:
+            return None
+        return None
+    return shutil.which(bin_name, path=extra_path if extra_path is not None else search_path())

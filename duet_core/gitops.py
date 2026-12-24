@@ -81,7 +81,7 @@ def git_diff_trees(workdir: Path, before: str | None, after: str | None) -> list
         return []
     try:
         st_r = subprocess.run(
-            ["git", "diff-tree", "-r", "--name-status", "--no-renames", before, after],
+            ["git", "-c", "core.quotepath=false", "diff-tree", "-r", "--relative", "--name-status", "--no-renames", before, after],
             cwd=workdir,
             capture_output=True,
             text=True,
@@ -89,7 +89,7 @@ def git_diff_trees(workdir: Path, before: str | None, after: str | None) -> list
             timeout=10,
         )
         ns_r = subprocess.run(
-            ["git", "diff-tree", "-r", "--numstat", "--no-renames", before, after],
+            ["git", "-c", "core.quotepath=false", "diff-tree", "-r", "--relative", "--numstat", "--no-renames", before, after],
             cwd=workdir,
             capture_output=True,
             text=True,
@@ -127,7 +127,7 @@ def git_file_diff(workdir: Path, before: str | None, after: str | None, rel_path
         return "", False
     try:
         r = subprocess.run(
-            ["git", "diff", "--no-renames", before, after, "--", rel_path],
+            ["git", "-c", "core.quotepath=false", "diff", "--relative", "--no-renames", before, after, "--", rel_path],
             cwd=workdir,
             capture_output=True,
             text=True,

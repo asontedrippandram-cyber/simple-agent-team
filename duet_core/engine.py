@@ -14,6 +14,7 @@ from .adapters import ADAPTERS, is_transient_error
 from .common import CN, ROLES, Cancelled, TurnError, die, out
 from .events import ConsoleInteraction, EventBus, Interaction, read_events
 from .gitops import git_diff_trees, git_snapshot_tree, snapshot
+from .plan_progress import plan_index, progress_prompt, reported_items
 from .state import (
     REMIND_MSG,
     STATUS_RE,
@@ -38,16 +39,18 @@ class Team:
         pause_mode: str | None = None,
         bus: EventBus | None = None,
         interaction: Interaction | None = None,
+        live_broker=None,
     ):
         self._lock = threading.RLock()
         self.wd, self.cfg, self.st = workdir, cfg, state
+        self.live_broker = live_broker
         if pause_mode in ("never", "stage", "every"):
             self.pause_mode = pause_mode
         else:
             self.pause_mode = "every" if pause else "never"
         self._pause_once = False
         self._stop_event = threading.Event()
-        self._queued_notes: list[str] = []
+        state.setdefault("queued_notes", [])
         self.max_rounds = int(cfg["max_rounds"])
         self.dd = workdir / ".duet"
         for sub in ("rounds", "raw"):
@@ -55,7 +58,9 @@ class Team:
         self.bus = bus or EventBus(self.dd)
         self.interaction = interaction or ConsoleInteraction()
         self.agents = {r: ADAPTERS[cfg[r]["cli"]](r, cfg[r], workdir, self.dd, int(cfg["turn_timeout_sec"])) for r in ROLES}
+        self._running_agents: dict[str, object] = {}
         models = state.setdefault("models", {})
+        efforts = state.setdefault("efforts", {})
         state.setdefault("stage", 1)
         state.setdefault("stages", [])
         state.setdefault("stage_log", [])
@@ -67,22 +72,29 @@ class Team:
             plan_text = plan_path.read_text(encoding="utf-8")
             state["plan_text"] = plan_text
         self.plan_text = plan_text or ""
+        implementation = self.plan_text[:state.get("implementation_chars")]
+        self.plan_lines = implementation.split("\n")
+        self.plan_index = plan_index(implementation, self.multi_stage)
         if self.plan_text:
             # 冻结副本：发给 agent 的方案路径指向它，续跑时不受方案文件后续编辑的影响
             (self.dd / "plan.md").write_text(self.plan_text, encoding="utf-8")
         if state["stages"] and self.plan_text:
-            self.stages_data = parse_stages(self.plan_text)
+            # A separate verification document can contain its own stage headings.
+            self.stages_data = parse_stages(self.plan_text[:state.get("implementation_chars")])
             if len(self.stages_data) < len(state["stages"]):
                 die(
                     f"方案与任务开始时不一致：任务记录了 {len(state['stages'])} 个阶段，冻结的方案里只解析出 "
                     f"{len(self.stages_data)} 个。请恢复方案后重试，或用 --fresh 重新开始"
                 )
-        for r in ROLES:  # 会话属于某个 CLI，中途换 CLI 需要重新开始
+        for r in ROLES:  # 支持中途动态切换 CLI：清掉旧 CLI 专属会话并在下一次调用自动注入交接上下文
             prev = state["agents"].get(r)
-            if prev and prev != cfg[r]["cli"] and state["sessions"].get(r):
-                die(f"{CN[r]} 的会话来自 {prev}，现配置为 {cfg[r]['cli']}；请用 --fresh 重新开始")
+            if prev and prev != cfg[r]["cli"]:
+                if state["sessions"].get(r) or state.get("phase") == "loop" or r in (state.get("boot") or {}):
+                    state["sessions"][r] = None
+                    state.setdefault("rehydrate_roles", {})[r] = {"from_cli": prev, "to_cli": cfg[r]["cli"]}
             state["agents"][r] = cfg[r]["cli"]
             models[r] = cfg[r].get("model") or ""
+            efforts[r] = str(cfg[r].get("effort") or "").strip()
 
     def snapshot_state(self) -> dict:
         with self._lock:
@@ -121,30 +133,147 @@ class Team:
 
     def add_note(self, text: str) -> None:
         with self._lock:
-            self._queued_notes.append(text)
+            self.st.setdefault("queued_notes", []).append(text)
+            self.save()
 
     def pending_notes(self) -> list[str]:
         with self._lock:
-            return list(self._queued_notes)
+            return list(self.st.get("queued_notes") or [])
 
     def remove_note(self, idx: int) -> bool:
         with self._lock:
-            if 0 <= idx < len(self._queued_notes):
-                self._queued_notes.pop(idx)
+            notes = self.st.setdefault("queued_notes", [])
+            if 0 <= idx < len(notes):
+                notes.pop(idx)
+                self.save()
                 return True
             return False
 
-    def _drain_notes(self) -> str:
+    def _drain_notes_list(self) -> list[str]:
         with self._lock:
-            notes = list(self._queued_notes)
-            self._queued_notes.clear()
-        return "".join(f"\n【人类补充】\n{n}\n" for n in notes)
+            notes = list(self.st.get("queued_notes") or [])
+            if notes:
+                self.st["queued_notes"] = []
+        return notes
+
+    def _drain_notes(self) -> str:
+        return "".join(f"\n【人类补充】\n{n}\n" for n in self._drain_notes_list())
 
     def cancel(self) -> None:
         self._stop_event.set()
-        for ag in self.agents.values():
+        with self._lock:
+            seen = list(self.agents.values()) + list(self._running_agents.values())
+        for ag in dict.fromkeys(seen):
             ag.cancel()
         self.interaction.cancel()
+
+    def active_process_snapshots(self) -> dict:
+        with self._lock:
+            targets = {r: (self._running_agents.get(r) or self.agents[r]) for r in ROLES}
+        out_snaps = {}
+        for r, ag in targets.items():
+            snap = ag.process_snapshot()
+            if snap:
+                out_snaps[r] = snap
+        return out_snaps
+
+    def update_role_config(self, role: str, spec: dict) -> dict:
+        """在运行/暂停中动态热更新某个角色的 CLI、模型、思考等级或权限参数，于该角色下一次调用生效。"""
+        if role not in ROLES:
+            die(f"未知角色：{role}")
+        cli = str(spec.get("cli") or "").strip()
+        if cli not in ADAPTERS:
+            die(f"不支持的 cli: {cli}")
+        full_spec = json.loads(json.dumps(spec))
+        full_spec["cli"] = cli
+        full_spec["model"] = str(full_spec.get("model") or "").strip()
+        full_spec["effort"] = str(full_spec.get("effort") or "").strip()
+        new_ag = ADAPTERS[cli](role, full_spec, self.wd, self.dd, int(self.cfg["turn_timeout_sec"]))
+        with self._lock:
+            prev_cli = self.st["agents"].get(role) or self.cfg[role]["cli"]
+            cli_changed = cli != prev_cli
+            in_flight = role in self._running_agents
+            self.cfg[role] = full_spec
+            self.agents[role] = new_ag
+            self.st["agents"][role] = cli
+            self.st.setdefault("models", {})[role] = new_ag.model
+            self.st.setdefault("efforts", {})[role] = new_ag.effort
+            rc = self.st.setdefault("run_config", {})
+            rc[role] = {
+                "cli": cli,
+                "model": new_ag.model,
+                "effort": new_ag.effort,
+                "args": list(full_spec["args"]) if isinstance(full_spec.get("args"), list) else None,
+            }
+            if cli_changed:
+                had_history = bool(
+                    self.st["sessions"].get(role)
+                    or self.st.get("phase") == "loop"
+                    or role in (self.st.get("boot") or {})
+                    or in_flight
+                )
+                self.st["sessions"][role] = None
+                if had_history:
+                    self.st.setdefault("rehydrate_roles", {})[role] = {"from_cli": prev_cli, "to_cli": cli}
+            self.save()
+        return {
+            "role": role,
+            "cli": cli,
+            "model": new_ag.model,
+            "effort": new_ag.effort,
+            "cli_changed": cli_changed,
+            "in_flight": in_flight,
+        }
+
+    def _build_rehydrate_prefix(self, role: str, info: dict) -> str:
+        """跨 CLI 切换时，为新接棒的 Agent 构造精炼的角色规则与进度交接上下文。"""
+        tpl = prompt_file(self.dd, f"{role}.md")
+        cut = tpl.find("## 方案")
+        rules_part = tpl[:cut].strip() if cut > 0 else tpl.strip()
+        rules_rendered = render(
+            rules_part,
+            tests_dir=self.cfg["tests_dir"],
+            plan_path=self.rel(self.dd / "plan.md"),
+            plan="",
+            stage_note="",
+        ).strip()
+        with self._lock:
+            stage_log = list(self.st.get("stage_log") or [])
+            stage_num = self.stage_num
+            stage_total = self.stage_total
+            stage_title = self.stage_title
+            rnd = int(self.st.get("round") or 0)
+        lines = [
+            f"【角色交接上下文：你已接替原 {info.get('from_cli') or '旧 Agent'} 担任「{CN[role]}」继续协作】",
+            "仓库中已保留此前所有代码、测试与提交记录。请勿从头推翻已完成工作。",
+            f"- 冻结方案文件：`{self.rel(self.dd / 'plan.md')}`（可按需直接阅读）",
+        ]
+        if self.multi_stage:
+            lines.append(f"- 当前阶段：阶段 {stage_num}/{stage_total}（{stage_title}），当前轮次：第 {max(1, rnd)} 轮")
+            if stage_log:
+                passed_txt = "；".join(f"阶段 {x['stage']}「{x['title']}」（{x['rounds']} 轮通过）" for x in stage_log)
+                lines.append(f"- 已通过阶段：{passed_txt}")
+            if 0 <= stage_num - 1 < len(self.stages_data):
+                st_txt = self.stages_data[stage_num - 1]["text"].strip()
+                if len(st_txt) <= 4000:
+                    lines.append("\n### 当前阶段方案内容\n" + st_txt)
+        else:
+            lines.append(f"- 当前轮次：第 {max(1, rnd)} 轮")
+        rdir = self.dd / "rounds"
+        if rdir.is_dir():
+            recent = sorted(
+                (p for p in rdir.glob("*.md") if p.is_file() and not p.name.endswith(".in.md")),
+                key=lambda p: p.stat().st_mtime,
+            )[-3:]
+            if recent:
+                rels = "、".join(f"`{self.rel(p)}`" for p in recent)
+                lines.append(f"- 最近轮次记录（按需查阅）：{rels}")
+        return (
+            rules_rendered
+            + "\n\n---\n"
+            + "\n".join(lines)
+            + "\n---\n\n请基于以上角色规范与交接上下文，直接处理下方当前消息：\n\n"
+        )
 
     # ---- 持久化
     def save(self):
@@ -165,7 +294,7 @@ class Team:
             return cand
 
     # ---- 单轮调用
-    def _call_agent(self, ag, role, msg, sent_name, on_act):
+    def _call_agent(self, ag, role, msg, sent_name, on_act, on_progress, on_live=None):
         """调用 agent；疑似临时故障时自动重试（次数见 cfg["cli_retries"]），每次重试都使用进入本轮时的会话。"""
         retries = max(0, int(self.cfg.get("cli_retries", 2)))
         base_delay = max(0.0, float(self.cfg.get("retry_delay_sec", 3)))
@@ -176,7 +305,9 @@ class Team:
             if self._stop_event.is_set():
                 raise Cancelled()
             res = ag.run(
-                msg, session, on_activity=on_act, stop_event=self._stop_event, full_text_path=self.dd / "rounds" / sent_name
+                msg, session, on_activity=on_act, on_progress=on_progress,
+                stop_event=self._stop_event, full_text_path=self.dd / "rounds" / sent_name,
+                on_live=on_live,
             )
             attempts.append(res)
             err = res["error"]
@@ -184,7 +315,8 @@ class Team:
                 break
             delay = base_delay * (attempt + 1)
             self.bus.emit(
-                "warning", message=(f"{CN[role]}的调用失败，{delay:g} 秒后自动重试（第 {attempt + 1}/{retries} 次）：{err[:200]}")
+                "warning", role=role, retry=attempt + 1, retry_delay=delay,
+                message=(f"{CN[role]}的调用失败，{delay:g} 秒后自动重试（第 {attempt + 1}/{retries} 次）：{err[:200]}")
             )
             if self._stop_event.wait(delay):
                 raise Cancelled()
@@ -193,65 +325,119 @@ class Team:
     def turn(self, role, msg, label, rnd=None, kind="handoff", parallel: bool = False):
         if self._stop_event.is_set():
             raise Cancelled()
-        ag = self.agents[role]
-        actual_label = self._next_label(label)
-        sent_name = f"{actual_label}.in.md"
-        (self.dd / "rounds" / sent_name).write_text(msg, encoding="utf-8")
         with self._lock:
+            ag = self.agents[role]
+            self._running_agents[role] = ag
             turn_rnd = self.st["round"] if rnd is None else rnd
-        self.bus.emit(
-            "turn_started",
-            label=actual_label,
-            role=role,
-            cli=ag.cli,
-            model=ag.model,
-            stage=self.stage_num,
-            round=turn_rnd,
-            kind=kind,
-        )
+            rehydrate_info = (
+                dict((self.st.get("rehydrate_roles") or {}).get(role) or {})
+                if (kind != "say" and not self.st["sessions"].get(role))
+                else {}
+            )
+        turn_ok = False
+        turn_err = ""
+        turn_usage = None
         t0 = time.time()
+        try:
+            actual_label = self._next_label(label)
+            sent_name = f"{actual_label}.in.md"
+            if rehydrate_info:
+                msg = self._build_rehydrate_prefix(role, rehydrate_info) + msg
+            note, allowed = progress_prompt(self.plan_lines, self.plan_index, self.stage_num, role, kind)
+            msg += note
+            (self.dd / "rounds" / sent_name).write_text(msg, encoding="utf-8")
+            if self.live_broker is not None:
+                self.live_broker.begin_turn(
+                    role,
+                    label=actual_label,
+                    cli=ag.cli,
+                    model=ag.model,
+                    effort=ag.effort,
+                    prompt=msg,
+                )
+            self.bus.emit(
+                "turn_started",
+                label=actual_label,
+                role=role,
+                cli=ag.cli,
+                model=ag.model,
+                effort=ag.effort,
+                stage=self.stage_num,
+                round=turn_rnd,
+                kind=kind,
+            )
+            t0 = time.time()
 
-        def on_act(tool, detail):
-            self.bus.emit("activity", label=actual_label, role=role, tool=tool, detail=detail[:200])
+            def on_act(tool, detail):
+                self.bus.emit("activity", label=actual_label, role=role, tool=tool, detail=detail[:200])
 
-        before_tree = git_snapshot_tree(self.wd)
-        attempts = self._call_agent(ag, role, msg, sent_name, on_act)
-        res = attempts[-1]
-        after_tree = git_snapshot_tree(self.wd) if before_tree else None
-        raw_changes = git_diff_trees(self.wd, before_tree, after_tree) if (before_tree and after_tree) else []
-        changes = raw_changes
-        if parallel and raw_changes:
-            # 并行首轮两角色共享工作区，按职责目录过滤避免把对方同期改动混入本轮卡片
-            tprefix = self.cfg["tests_dir"].strip("/").replace("\\", "/") + "/"
-            if role == "implementer":
-                changes = [c for c in raw_changes if not c["path"].startswith(tprefix)]
-            elif role == "verifier":
-                changes = [c for c in raw_changes if c["path"].startswith(tprefix)]
-        with self._lock:
-            for a in attempts:
-                if a["session"]:
-                    self.st["sessions"][role] = a["session"]
-                if a["usage"]:
-                    tot = self.st["usage"].setdefault(role, {"in": 0, "cached": 0, "out": 0, "turns": 0})
-                    for k in ("in", "cached", "out"):
-                        tot[k] += a["usage"][k]
-                    tot["turns"] += 1
-            if before_tree and after_tree:
-                self.st.setdefault("turn_trees", {})[actual_label] = {
-                    "before": before_tree,
-                    "after": after_tree,
-                    "changes": changes,
-                    "parallel": bool(parallel),
-                }
-            self.save()
-        if res["error"]:
+            def on_progress(message):
+                active = reported_items(message, allowed).get("active")
+                if active:
+                    self.bus.emit("plan_focus", role=role, label=actual_label, stage=self.stage_num, line=active[-1])
+
+            on_live = (lambda item: self.live_broker.publish(role, item)) if self.live_broker is not None else None
+            is_say = kind == "say"
+            before_tree = None if is_say else git_snapshot_tree(self.wd)
+            attempts = self._call_agent(ag, role, msg, sent_name, on_act, on_progress if allowed else None, on_live=on_live)
+            res = attempts[-1]
+            turn_usage = res.get("usage")
+            after_tree = git_snapshot_tree(self.wd) if before_tree else None
+            raw_changes = git_diff_trees(self.wd, before_tree, after_tree) if (before_tree and after_tree) else []
+            changes = raw_changes
+            if parallel and raw_changes:
+                # 并行首轮两角色共享工作区，按职责目录过滤避免把对方同期改动混入本轮卡片
+                tprefix = Path(self.cfg["tests_dir"]).as_posix().strip("/") + "/"
+                if role == "implementer":
+                    changes = [c for c in raw_changes if not c["path"].startswith(tprefix)]
+                elif role == "verifier":
+                    changes = [c for c in raw_changes if c["path"].startswith(tprefix)]
             with self._lock:
-                self.st["last_error"] = {"role": role, "label": actual_label, "message": res["error"]}
+                for a in attempts:
+                    if (
+                        a["session"]
+                        and self.st["agents"].get(role) == ag.cli
+                        and (not a["error"] or self.st["sessions"].get(role))
+                    ):
+                        self.st["sessions"][role] = a["session"]
+                    if a["usage"]:
+                        tot = self.st["usage"].setdefault(role, {"in": 0, "cached": 0, "out": 0, "turns": 0})
+                        for k in ("in", "cached", "out"):
+                            tot[k] += a["usage"][k]
+                        tot["turns"] += 1
+                if not is_say and before_tree and after_tree:
+                    self.st.setdefault("turn_trees", {})[actual_label] = {
+                        "before": before_tree,
+                        "after": after_tree,
+                        "changes": changes,
+                        "parallel": bool(parallel),
+                    }
                 self.save()
-            raise TurnError(f"{CN[role]} 本轮失败：{res['error']}\n  原始日志：{self.rel(res['raw'])}")
-        with self._lock:
-            self.st["last_error"] = None
-            self.save()
+            if res["error"]:
+                turn_err = str(res["error"])
+                if not is_say:
+                    with self._lock:
+                        self.st["last_error"] = {"role": role, "label": actual_label, "message": res["error"]}
+                        self.save()
+                self.bus.emit("turn_failed", role=role, label=actual_label, message=str(res["error"])[:200])
+                raise TurnError(f"{CN[role]} 本轮失败：{res['error']}\n  原始日志：{self.rel(res['raw'])}")
+            turn_ok = True
+            if not is_say:
+                with self._lock:
+                    self.st["last_error"] = None
+                    if rehydrate_info and self.st["agents"].get(role) == ag.cli:
+                        rr = self.st.get("rehydrate_roles")
+                        if isinstance(rr, dict):
+                            rr.pop(role, None)
+                            if not rr:
+                                self.st.pop("rehydrate_roles", None)
+                    self.save()
+        finally:
+            if self.live_broker is not None:
+                self.live_broker.end_turn(role, ok=turn_ok, error=turn_err, secs=round(time.time() - t0, 2), usage=turn_usage)
+            with self._lock:
+                if self._running_agents.get(role) is ag:
+                    self._running_agents.pop(role, None)
         text = res["text"].strip() or "(空回复)"
         report_name = f"{actual_label}.md"
         path = self.dd / "rounds" / report_name
@@ -261,6 +447,10 @@ class Team:
         lines = text.splitlines()
         turn_status = final_marker(STATUS_RE, text) if role == "implementer" else None
         turn_verdict = final_marker(VERDICT_RE, text) if (role == "verifier" and kind != "tests") else None
+        progress = {}
+        if allowed and kind != "tests" and (turn_status or turn_verdict):
+            progress = reported_items(text, allowed)
+            progress.pop("active", None)
         self.bus.emit(
             "turn_finished",
             label=actual_label,
@@ -273,6 +463,7 @@ class Team:
             sent=sent_name,
             status=turn_status,
             verdict=turn_verdict,
+            plan_progress=progress,
             preview="\n".join(lines[:14]),
             total_lines=len(lines),
             kind=kind,
@@ -409,6 +600,7 @@ class Team:
     def build_bootstrap_msgs(self) -> dict[str, str]:
         with self._lock:
             boot_note = self.st.get("boot_note")
+            boot_notes = list(self.st.get("boot_notes") or [])
         if self.multi_stage and self.stage_num >= 2:
             stage_obj = self.stages_data[self.stage_num - 1]
             kw = dict(
@@ -443,6 +635,8 @@ class Team:
             }
         if boot_note:
             msgs = {r: m + f"\n【人类补充】\n{boot_note}\n" for r, m in msgs.items()}
+        for bn in boot_notes:
+            msgs = {r: m + f"\n【人类补充】\n{bn}\n" for r, m in msgs.items()}
         return msgs
 
     def bootstrap(self):
@@ -465,8 +659,13 @@ class Team:
             note = self.gate(desc, to="both", rnd=1, is_stage_switch=is_switch, prev_stage=prev_stage)
             if note is None:
                 return False
+        extra_list = self._drain_notes_list()
+        if note:
+            extra_list.append(note)
         announce_stage = False
         with self._lock:
+            if extra_list:
+                st.setdefault("boot_notes", []).extend(extra_list)
             if int(st.get("round") or 0) < 1:
                 st["round"] = 1
             if self.multi_stage and st.get("_announced_stage") != self.stage_num:
@@ -476,11 +675,6 @@ class Team:
         if announce_stage:
             self.bus.emit("stage_started", stage=self.stage_num, total=self.stage_total, title=self.stage_title)
         msgs = self.build_bootstrap_msgs()
-        extra = self._drain_notes()
-        if extra:
-            msgs = {r: m + extra for r, m in msgs.items()}
-        if note:
-            msgs = {r: m + f"\n【人类补充】\n{note}\n" for r, m in msgs.items()}
         pfx = self.prefix()
         labels = {"implementer": f"{pfx}R01-implementer", "verifier": f"{pfx}R00-verifier-tests"}
         kinds = {"implementer": "bootstrap", "verifier": "tests"}
@@ -531,6 +725,7 @@ class Team:
                 )
         with self._lock:
             st.pop("boot_note", None)
+            st.pop("boot_notes", None)
             st.update(phase="loop", round=1)
             ipath = Path(st["boot"]["implementer"])
             self.save()
@@ -544,6 +739,7 @@ class Team:
             st["max_rounds"] = self.max_rounds
             st["pause_mode"] = self.pause_mode
             st["pause_each"] = self.pause_each
+            st["last_error"] = None
             if not st.get("base_tree"):
                 bt = git_snapshot_tree(self.wd)
                 if bt:
@@ -609,10 +805,14 @@ class Team:
                         r_now, u_now = st["round"], json.loads(json.dumps(st["usage"]))
                     self.bus.emit("run_finished", status="stopped", round=r_now, usage=u_now)
                     return 0
-                with self._lock:
-                    p = dict(st["pending"])
                 extra = self._drain_notes()
-                msg = p["msg"] + extra + (f"\n【人类补充】\n{note}\n" if note else "")
+                added = extra + (f"\n【人类补充】\n{note}\n" if note else "")
+                with self._lock:
+                    if added:
+                        st["pending"]["msg"] += added
+                        self.save()
+                    p = dict(st["pending"])
+                msg = p["msg"]
                 role, rnd = p["role"], p["round"]
                 label = f"{self.prefix()}R{rnd:02d}-{role}" + ("" if p["kind"] == "handoff" else f"-{p['kind']}")
                 tdir = self.wd / self.cfg["tests_dir"]

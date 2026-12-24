@@ -58,7 +58,7 @@ global.window = {
       return n;
     },
     api: async (method, url) => (/\/pending$/.test(url || '') ? { msg: '待发消息预览内容' } : {}),
-    setMarkdown() {}, toast() {}, fmtK: String, fmtHit: () => '0%', fmtClock: () => '00:00',
+    setMarkdown(el, raw) { if (el) el.textContent = raw || ''; }, toast() {}, fmtK: String, fmtHit: () => '0%', fmtClock: () => '00:00',
     CN: { implementer: '实施者', verifier: '验证者' },
     STATUS_TEXT: {
       idle: '空闲', running: '运行中', waiting: '等待确认', blocked: '受阻',

@@ -70,7 +70,7 @@ def parse_codex_args(argv: list[str]) -> tuple[str, str]:
     i = 0
     while i < len(argv):
         a = argv[i]
-        if a in ("-o", "--output", "-m", "--model", "-c", "--config") and i + 1 < len(argv):
+        if a in ("-o", "--output", "-m", "--model", "-c", "--config", "--effort") and i + 1 < len(argv):
             if a in ("-o", "--output"):
                 out_path = argv[i + 1]
             i += 2
@@ -175,6 +175,13 @@ def main() -> None:
     else:
         sid, out_path = parse_codex_args(sys.argv[1:])
         emit({"type": "thread.started", "thread_id": sid})
+
+    if step.get("focus"):
+        message = f"PLAN_ACTIVE: {step['focus']}"
+        if cli == "claude":
+            emit({"type": "assistant", "message": {"content": [{"type": "text", "text": message}]}})
+        else:
+            emit({"type": "item.completed", "item": {"type": "agent_message", "text": message}})
 
     tools = step.get("tools") or []
     for t in tools:

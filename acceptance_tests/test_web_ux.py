@@ -29,6 +29,7 @@ from duet_testutil import (  # noqa: E402
     SSECollector,
     free_port,
     http_req,
+    planner_cli,
     poll_status,
     write_fake_config,
 )
@@ -122,6 +123,9 @@ class WebUXAcceptanceTest(unittest.TestCase):
             time.sleep(0.2)
 
     def test_ac_w2_create_project_with_git_and_cron_next_template(self):
+        cli = planner_cli(self.base)
+        dp.save_settings({"planner": cli.__enter__()})
+        self.addCleanup(cli.__exit__, None, None, None)
         code, _, raw = http_req(
             self.port,
             "POST",
@@ -365,6 +369,9 @@ class WebUXAcceptanceTest(unittest.TestCase):
         self.assertEqual(msgs2[-2]["text"], "解释下细节")
 
     def test_ac_w10_two_projects_concurrent_isolated(self):
+        cli = planner_cli(self.base)
+        dp.save_settings({"planner": cli.__enter__()})
+        self.addCleanup(cli.__exit__, None, None, None)
         # Create second project
         code, _, raw = http_req(
             self.port, "POST", "/api/projects", token=self.token, body={"name": "proj-b", "init_git": False, "template": "blank"}
